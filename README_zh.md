@@ -6,6 +6,34 @@
 
 Zerith H1 Pro 的独立 Forge robot 交付包，包含真机 driver、Python 3.12 SDK runtime、基础 CLI，以及最小 Dora 真机/仿真 demo。
 
+## 节点接口与接线
+
+将 H1 Pro 机器人及相机接入 Dora。独立相机入口从相机配置读取输出端口名。
+
+| 运行入口 | 输入 | 输出 | 常见上游类型 | 常见下游类型 |
+| --- | --- | --- | --- | --- |
+| `robots-zerith-h1-pro` | `tick`, `command`, `master_joint_state`, `locomotion_command`, `done` | `joint_state`, `image/high`, `image/left`, `image/right` | 控制器 / 遥操作 | 策略 / 显示节点 |
+| `robots-zerith-h1-pro-camera` | `tick` | `camera.output_id`, `camera.depth_output_id` | 定时器 | 显示节点 / 策略 |
+
+命令定义 · [pyproject.toml](pyproject.toml) (`robots-zerith-h1-pro`, `robots_zerith_h1_pro`, `robot_zerith_h1_pro`, `robots-zerith-h1-pro-camera`, `robots_zerith_h1_pro_camera`)
+
+端口定义 · [camera_io.py](src/robots_zerith_h1_pro/camera_io.py) · [camera_main.py](src/robots_zerith_h1_pro/camera_main.py) · [main.py](src/robots_zerith_h1_pro/main.py) · [subprocess_node.py](src/robots_zerith_h1_pro/subprocess_node.py)
+
+示例接线
+
+- [examples/02_dora_tests/hardware_minimal/dataflow.yaml](examples/02_dora_tests/hardware_minimal/dataflow.yaml) — `task_robot/robot_0/action` → `zerith_h1_pro/command` · `zerith_h1_pro/joint_state` → `task_robot/robot_0/state`
+
+### Endpoint 注册与 Tool 映射
+
+本仓节点通过 Dora 端口接入，未注册 Forge ToolEndpoint。
+
+### 版本适用范围
+
+| 分支 | 运行环境 | 对应版本源码 |
+| --- | --- | --- |
+| `main` | Forge 2.x | [pyproject.toml](pyproject.toml) · [接口实现](src/robots_zerith_h1_pro/main.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/adapter-robot-zerith-h1-pro/blob/b3ae2265097ac2fce1375562cd3e97e8fd035c13/pyproject.toml) · [接口实现](https://github.com/PhyAgentOS/adapter-robot-zerith-h1-pro/blob/b3ae2265097ac2fce1375562cd3e97e8fd035c13/src/robots_zerith_h1_pro/main.py) |
+
 ## 版本与环境
 
 本版本为 **2.0.0**，对应 Forge 2.x / Dora 1.x。**BREAKING CHANGE**：不能把本节点与 Forge 1.x / Dora 0.4.x 节点直接混用；调用方、消息生产者/消费者和 `adapter-forge-gateway` 必须对齐版本线。旧部署继续使用 `stable/1.x`。
