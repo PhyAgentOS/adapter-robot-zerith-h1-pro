@@ -6,6 +6,34 @@
 
 Standalone Forge robot package for Zerith H1 Pro, with the hardware driver, Python 3.12 SDK runtime, CLI, simulation assets and minimal Dora hardware/simulation examples.
 
+## Node interfaces and wiring
+
+Bridge the H1 Pro robot and cameras to Dora. The camera-only entry point reads its output IDs from the camera configuration.
+
+| Entry point | Inputs | Outputs | Typical upstream | Typical downstream |
+| --- | --- | --- | --- | --- |
+| `robots-zerith-h1-pro` | `tick`, `command`, `master_joint_state`, `locomotion_command`, `done` | `joint_state`, `image/high`, `image/left`, `image/right` | controller / teleop | policy / viewer |
+| `robots-zerith-h1-pro-camera` | `tick` | `camera.output_id`, `camera.depth_output_id` | timer | viewer / policy |
+
+Declared commands · [pyproject.toml](pyproject.toml) (`robots-zerith-h1-pro`, `robots_zerith_h1_pro`, `robot_zerith_h1_pro`, `robots-zerith-h1-pro-camera`, `robots_zerith_h1_pro_camera`)
+
+Port definitions · [camera_io.py](src/robots_zerith_h1_pro/camera_io.py) · [camera_main.py](src/robots_zerith_h1_pro/camera_main.py) · [main.py](src/robots_zerith_h1_pro/main.py) · [subprocess_node.py](src/robots_zerith_h1_pro/subprocess_node.py)
+
+Example connections
+
+- [examples/02_dora_tests/hardware_minimal/dataflow.yaml](examples/02_dora_tests/hardware_minimal/dataflow.yaml) — `task_robot/robot_0/action` → `zerith_h1_pro/command` · `zerith_h1_pro/joint_state` → `task_robot/robot_0/state`
+
+### Endpoints and Tool bindings
+
+This node has no Forge ToolEndpoint registration. Its Dora ports are the integration surface.
+
+### Version lines
+
+| Branch | Runtime family | Source for this line |
+| --- | --- | --- |
+| `main` | Forge 2.x | [pyproject.toml](pyproject.toml) · [interface](src/robots_zerith_h1_pro/main.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/adapter-robot-zerith-h1-pro/blob/b3ae2265097ac2fce1375562cd3e97e8fd035c13/pyproject.toml) · [interface](https://github.com/PhyAgentOS/adapter-robot-zerith-h1-pro/blob/b3ae2265097ac2fce1375562cd3e97e8fd035c13/src/robots_zerith_h1_pro/main.py) |
+
 ## Version and environment
 
 This is version **2.0.0**, targeting Forge 2.x / Dora 1.x. **BREAKING CHANGE:** do not mix this node with Forge 1.x / Dora 0.4.x nodes. Callers, message producers/consumers and `adapter-forge-gateway` must use the same compatibility line. Keep legacy deployments on `stable/1.x`.
