@@ -36,7 +36,7 @@ This node has no Forge ToolEndpoint registration. Its Dora ports are the integra
 
 ## Version and environment
 
-This is version **2.0.0**, targeting Forge 2.x / Dora 1.x. **BREAKING CHANGE:** do not mix this node with Forge 1.x / Dora 0.4.x nodes. Callers, message producers/consumers and `adapter-forge-gateway` must use the same compatibility line. Keep legacy deployments on `stable/1.x`.
+This is version **2.1.0**, targeting Forge 2.x / Dora 1.x. **BREAKING CHANGE:** do not mix this node with Forge 1.x / Dora 0.4.x nodes. Callers, message producers/consumers and `adapter-forge-gateway` must use the same compatibility line. Keep legacy deployments on `stable/1.x`.
 
 - Python 3.12; frozen dependencies use Dora 1.0.1, Forge Common 2.1.0, Msgs 2.1.0, Robot 2.0.0 and Pillow 13.
 - Msgs 2.1.0 supports Pillow 13, removing the old Msgs/Pillow upper-bound conflict. Builds use a security-fixed setuptools version.
@@ -87,6 +87,8 @@ locomotion_max_wz_radps: 0.4
 locomotion_max_wheel_speed_radps: 1.0
 locomotion_command_timeout_seconds: 0.25
 ```
+
+`locomotion_max_wheel_speed_radps` is the effective limit for both locomotion and direct wheel commands. It accepts finite positive values; `5.0` is only the default, not a fixed ceiling. Configured body limits must remain feasible for the wheel geometry and limit. A higher software setting is not a manufacturer rating.
 
 Wheel radius and track width come from the delivered model. Validate effective rolling radius, steering direction and slip before hardware use. The vendored SDK calls the wheel field `Speed` without specifying units or declaring its example `±1` a hardware limit. The project currently interprets it as wheel rad/s and uses `1.0` as a conservative project limit; confirm this against `Speed_Actual` and measured position derivatives with wheels safely raised. Route the `LocomotionCommand` source directly to `locomotion_command`. Chassis commands have a separate latest-only IPC queue and take priority over at most one joint command per iteration. IPC receive time counts toward watchdog freshness, preventing stale nonzero commands from restarting the base.
 

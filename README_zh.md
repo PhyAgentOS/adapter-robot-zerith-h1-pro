@@ -36,7 +36,7 @@ Zerith H1 Pro 的独立 Forge robot 交付包，包含真机 driver、Python 3.1
 
 ## 版本与环境
 
-本版本为 **2.0.0**，对应 Forge 2.x / Dora 1.x。**BREAKING CHANGE**：不能把本节点与 Forge 1.x / Dora 0.4.x 节点直接混用；调用方、消息生产者/消费者和 `adapter-forge-gateway` 必须对齐版本线。旧部署继续使用 `stable/1.x`。
+本版本为 **2.1.0**，对应 Forge 2.x / Dora 1.x。**BREAKING CHANGE**：不能把本节点与 Forge 1.x / Dora 0.4.x 节点直接混用；调用方、消息生产者/消费者和 `adapter-forge-gateway` 必须对齐版本线。旧部署继续使用 `stable/1.x`。
 
 - Python 3.12；冻结依赖为 Dora 1.0.1、Forge Common 2.1.0、Msgs 2.1.0、Robot 2.0.0、Pillow 13。
 - Msgs 2.1.0 支持 Pillow 13，消除旧 Msgs/Pillow 上限冲突；构建使用修复版 setuptools。
@@ -87,6 +87,8 @@ locomotion_max_wz_radps: 0.4
 locomotion_max_wheel_speed_radps: 1.0
 locomotion_command_timeout_seconds: 0.25
 ```
+
+`locomotion_max_wheel_speed_radps` 是 locomotion 与直接 wheel 指令共用的实际限值，接受有限正数；`5.0` 只是默认值，不再作为固定封顶。底盘速度配置仍须满足轮径、轮距与轮速约束。提高软件限值不代表厂商额定能力。
 
 轮径和轮距来自交付模型，真机启用前必须校验有效滚动半径、转向方向和打滑影响。vendored SDK 只把 wheel 字段称为 `Speed`，没有明确写出单位，也未声明示例使用的 `±1` 是硬件上限；当前按 wheel rad/s 换算，并把 `1.0` 作为项目保守安全上限，必须通过架空轮的 `Speed_Actual` 与位置导数实测确认。Dora 中应将 `LocomotionCommand` source 直接连接到 Zerith 节点的 `locomotion_command`；底盘命令使用独立 latest-only IPC queue，并优先于每轮最多一条关节命令处理。IPC 接收时间计入 watchdog freshness，过期非零命令不会重新启动底盘。
 

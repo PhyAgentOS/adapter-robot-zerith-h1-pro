@@ -7,11 +7,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NODE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 echo "==> [robots_zerith_h1_pro] 校验 H1 SDK 二进制..."
-ROBOT_SO="${NODE_DIR}/third_party/H1_SDK_1.3.7/h1_sdk_v1.3.7_py3.12/lib/lib_h1_sdk_python"*.so
-CAMERA_SO="${NODE_DIR}/third_party/H1_SDK_1.3.7/camera_sdk_python/lib/_camera_client_native"*.so
 shopt -s nullglob
-_robot=( ${ROBOT_SO} )
-_camera=( ${CAMERA_SO} )
+_robot=( "${NODE_DIR}/third_party/H1_SDK_1.3.7/h1_sdk_v1.3.7_py3.12/lib/lib_h1_sdk_python"*.so )
+_camera=( "${NODE_DIR}/third_party/H1_SDK_1.3.7/camera_sdk_python/lib/_camera_client_native"*.so )
 shopt -u nullglob
 if [[ ${#_robot[@]} -eq 0 ]]; then
   echo "ERROR: 未找到 robot SDK .so，请先构建 third_party/H1_SDK_1.3.7/h1_sdk_v1.3.7_py3.12" >&2
