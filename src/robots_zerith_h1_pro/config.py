@@ -19,12 +19,12 @@ LOCAL_CAMERA_HOST = "127.0.0.1"
 
 # Low-level locomotion defaults. Geometry is derived from the delivered H1 Pro
 # model. The SDK does not document wheel Speed units/limits; wheel commands use
-# rad/s here, and the ceiling below is a project limit, not a manufacturer rating.
+# rad/s here. The value below is a default; the configured limit is authoritative.
 ZERITH_H1_PRO_WHEEL_RADIUS_M = 0.0835
 ZERITH_H1_PRO_WHEEL_TRACK_WIDTH_M = 0.379
 ZERITH_H1_PRO_MAX_VX_MPS = 0.30
 ZERITH_H1_PRO_MAX_WZ_RADPS = 1.00
-ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS = 5.0
+ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS = 5.0
 ZERITH_H1_PRO_LOCOMOTION_COMMAND_TIMEOUT_SECONDS = 0.25
 
 
@@ -63,13 +63,13 @@ ZERITH_H1_PRO_ACTUATOR_SPECS = (
         name="wheel_left",
         kind="continuous",
         mode="velocity",
-        max_velocity=ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+        max_velocity=ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
     ),
     ActuatorSpec(
         name="wheel_right",
         kind="continuous",
         mode="velocity",
-        max_velocity=ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+        max_velocity=ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
     ),
     ActuatorSpec(name="lift", kind="prismatic", min_position=0.0, max_position=0.8),
     ActuatorSpec(name="waist_down", kind="revolute", min_position=0.0, max_position=1.3),
@@ -253,7 +253,7 @@ class ZerithH1ProNodeConfig:
     wheel_track_width_m: float = ZERITH_H1_PRO_WHEEL_TRACK_WIDTH_M
     locomotion_max_vx_mps: float = ZERITH_H1_PRO_MAX_VX_MPS
     locomotion_max_wz_radps: float = ZERITH_H1_PRO_MAX_WZ_RADPS
-    locomotion_max_wheel_speed_radps: float = ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS
+    locomotion_max_wheel_speed_radps: float = ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS
     locomotion_command_timeout_seconds: float = (
         ZERITH_H1_PRO_LOCOMOTION_COMMAND_TIMEOUT_SECONDS
     )
@@ -309,7 +309,7 @@ class ZerithH1ProNodeConfig:
         locomotion_max_wheel_speed_radps = float(
             data.get(
                 "locomotion_max_wheel_speed_radps",
-                ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+                ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
             )
         )
         locomotion_command_timeout_seconds = float(
@@ -329,11 +329,6 @@ class ZerithH1ProNodeConfig:
         for key, value in locomotion_values.items():
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{key} 必须是有限正数")
-        if locomotion_max_wheel_speed_radps > ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS:
-            raise ValueError(
-                "locomotion_max_wheel_speed_radps 不得超过项目保守轮速上限 "
-                f"{ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS}"
-            )
         max_feasible_vx = wheel_radius_m * locomotion_max_wheel_speed_radps
         if locomotion_max_vx_mps > max_feasible_vx:
             raise ValueError(

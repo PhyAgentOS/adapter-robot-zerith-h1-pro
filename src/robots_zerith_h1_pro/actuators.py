@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from forge_msgs import JointCommand, JointState, LocomotionCommand
 
-from .config import ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS
+from .config import ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS
 
 # actuator_name -> vendor SDK enum member name
 ACTUATOR_ENUM_NAME_MAP: dict[str, str] = {
@@ -53,16 +53,16 @@ LIFT_M_RANGE = (0.0, 0.8)
 # Position actuator limits come from the SDK demo:
 # H1_SDK_1.3.7/robot_SDK/example/h1_low_level_motor_limit.cpp.
 # The vendored SDK does not document wheel Speed units or limits; wheel bounds
-# use the shared project ceiling in config.py and are not manufacturer ratings.
+# describe defaults only; the driver applies the configured wheel-speed limit.
 # Linear axes are exposed in meters.
 ACTUATOR_LIMITS: dict[str, tuple[float, float]] = {
     "wheel_left": (
-        -ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
-        ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+        -ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
+        ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
     ),
     "wheel_right": (
-        -ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
-        ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+        -ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
+        ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
     ),
     "lift": LIFT_M_RANGE,
     "waist_down": (0.0, 1.3),
