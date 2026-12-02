@@ -128,7 +128,7 @@ class LocomotionConfigTest(unittest.TestCase):
             ("wheel_track_width_m", -1.0),
             ("locomotion_max_vx_mps", math.inf),
             ("locomotion_max_wz_radps", math.nan),
-            ("locomotion_max_wheel_speed_radps", 5.1),
+            ("locomotion_max_wheel_speed_radps", math.inf),
             ("locomotion_command_timeout_seconds", 0.0),
         ):
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -145,7 +145,7 @@ class LocomotionConfigTest(unittest.TestCase):
 
 
 class LocomotionDriverTest(unittest.TestCase):
-    def test_constructor_accepts_new_ceiling_and_rejects_excess(self) -> None:
+    def test_constructor_uses_configured_wheel_limit_above_default(self) -> None:
         fake_sdk = SimpleNamespace(EtherCAT_Motor_Index=_MotorIndex)
         with patch("zerith_h1_pro.driver.sdk.load_h1_sdk", return_value=fake_sdk), \
                 patch.object(ZerithH1ProDriver, "connect") as connect:
@@ -156,11 +156,14 @@ class LocomotionDriverTest(unittest.TestCase):
             self.assertEqual(driver.locomotion_max_wheel_speed_radps, 5.0)
             self.assertEqual(driver._locomotion_spec.max_vx, 0.30)
             self.assertEqual(driver._locomotion_spec.max_wz, 1.00)
-            with self.assertRaisesRegex(ValueError, "project safety ceiling"):
-                ZerithH1ProDriver(
-                    sdk_root="unused", auto_connect=False,
-                    locomotion_max_wheel_speed_radps=5.1,
-                )
+            faster = ZerithH1ProDriver(
+                sdk_root="unused", auto_connect=False,
+                actuator_order=["wheel_left", "wheel_right"],
+                locomotion_max_vx_mps=1.0,
+                locomotion_max_wz_radps=6.28,
+                locomotion_max_wheel_speed_radps=26.23,
+            )
+            self.assertEqual(faster.locomotion_max_wheel_speed_radps, 26.23)
             connect.assert_not_called()
 
     def test_navigation_limits_preserve_curvature_under_wheel_saturation(self) -> None:
@@ -179,6 +182,42 @@ class LocomotionDriverTest(unittest.TestCase):
                 self.assertGreater(actual_vx / vx, 0.0)
                 self.assertLess(actual_vx / vx, 1.0)
                 self.assertAlmostEqual(actual_vx / vx, actual_wz / wz)
+
+    def test_full_speed_commands_reach_sdk_without_old_ceiling(self) -> None:
+        for vx, wz in ((1.0, 0.0), (0.0, 6.28), (1.0, 6.28), (-1.0, -6.28)):
+            with self.subTest(vx=vx, wz=wz):
+                config = ZerithH1ProNodeConfig.from_dict({
+                    "locomotion_max_vx_mps": 1.0,
+                    "locomotion_max_wz_radps": 6.28,
+                    "locomotion_max_wheel_speed_radps": 26.23,
+                })
+                robot = _FakeRobot()
+                driver = _driver(robot, max_vx=1.0, max_wz=6.28)
+                driver.wheel_radius_m = config.wheel_radius_m
+                driver.wheel_track_width_m = config.wheel_track_width_m
+                driver.locomotion_max_wheel_speed_radps = config.locomotion_max_wheel_speed_radps
+                driver.set_locomotion_command(LocomotionCommand(vx=vx, vy=0, wz=wz))
+                left, right = [speed for _, speed in robot.calls]
+                self.assertAlmostEqual((left + right) * config.wheel_radius_m / 2, vx)
+                self.assertAlmostEqual((right - left) * config.wheel_radius_m / config.wheel_track_width_m, wz)
+                self.assertLessEqual(max(abs(left), abs(right)), 26.23)
+                self.assertGreater(max(abs(left), abs(right)), 5.0)
+
+    def test_direct_wheels_use_configured_limit_above_and_below_default(self) -> None:
+        for limit in (0.5, 26.23):
+            with self.subTest(limit=limit):
+                robot = _FakeRobot()
+                driver = _driver(robot)
+                driver._actuator_order = ["wheel_left", "wheel_right"]
+                driver._enum_map = {"wheel_left": 10, "wheel_right": 11}
+                driver._non_action_mode_warned = False
+                driver.locomotion_max_wheel_speed_radps = limit
+                driver.set_command(JointCommand(
+                    name=["wheel_left", "wheel_right"], velocity=[2 * limit, -2 * limit],
+                ))
+                self.assertEqual(robot.calls, [(10, limit), (11, -limit)])
+                driver._apply_locomotion_watchdog(now=time.monotonic() + 1)
+                self.assertEqual(robot.calls[-2:], [(10, 0.0), (11, 0.0)])
 
     def test_driver_satisfies_standard_locomotion_protocol(self) -> None:
         self.assertIsInstance(_driver(_FakeRobot()), LocomotionRobotDriver)
