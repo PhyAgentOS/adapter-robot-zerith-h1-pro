@@ -48,7 +48,9 @@ locomotion_max_wheel_speed_radps: 1.0
 locomotion_command_timeout_seconds: 0.25
 ```
 
-轮径和轮距来自交付模型，真机启用前必须校验有效滚动半径、转向方向和打滑影响。vendored SDK 只把 wheel 字段称为 `Speed`，没有明确写出单位，也未声明示例使用的 `±1` 是硬件上限；当前按 wheel rad/s 换算，并把 `1.0` 作为项目保守安全上限，必须通过架空轮的 `Speed_Actual` 与位置导数实测确认。Dora 中应将 `LocomotionCommand` source 直接连接到 Zerith 节点的 `locomotion_command`；底盘命令使用独立 latest-only IPC queue，并优先于每轮最多一条关节命令处理。IPC 接收时间计入 watchdog freshness，过期非零命令不会重新启动底盘。
+`locomotion_max_wheel_speed_radps` 同时限制 locomotion 和直接 wheel 指令，接受有限正数；`5.0` 仅为默认值，不再作为固定封顶。底盘速度配置仍须满足轮径、轮距与轮速约束。
+
+轮径和轮距来自交付模型，真机启用前必须校验有效滚动半径、转向方向和打滑影响。vendored SDK 只把 wheel 字段称为 `Speed`，没有明确写出单位，也未声明示例使用的 `±1` 是硬件上限；当前按 wheel rad/s 换算，示例中的 `1.0` 仅为示例配置，必须通过架空轮的 `Speed_Actual` 与位置导数实测确认。Dora 中应将 `LocomotionCommand` source 直接连接到 Zerith 节点的 `locomotion_command`；底盘命令使用独立 latest-only IPC queue，并优先于每轮最多一条关节命令处理。IPC 接收时间计入 watchdog freshness，过期非零命令不会重新启动底盘。
 
 ## 打包 Dora 节点
 

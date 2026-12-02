@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 import math
 import sys
@@ -42,7 +43,7 @@ from .config import (
     ZERITH_H1_PRO_DEFAULT_POSITIONS,
     ZERITH_H1_PRO_LOCOMOTION_COMMAND_TIMEOUT_SECONDS,
     ZERITH_H1_PRO_MAX_VX_MPS,
-    ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+    ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
     ZERITH_H1_PRO_MAX_WZ_RADPS,
     ZERITH_H1_PRO_POSITION_ACTUATOR_ORDER,
     ZERITH_H1_PRO_WHEEL_RADIUS_M,
@@ -128,7 +129,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
         wheel_track_width_m: float = ZERITH_H1_PRO_WHEEL_TRACK_WIDTH_M,
         locomotion_max_vx_mps: float = ZERITH_H1_PRO_MAX_VX_MPS,
         locomotion_max_wz_radps: float = ZERITH_H1_PRO_MAX_WZ_RADPS,
-        locomotion_max_wheel_speed_radps: float = ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS,
+        locomotion_max_wheel_speed_radps: float = ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
         locomotion_command_timeout_seconds: float = (
             ZERITH_H1_PRO_LOCOMOTION_COMMAND_TIMEOUT_SECONDS
         ),
@@ -181,10 +182,6 @@ class ZerithH1ProDriver(BaseRobotDriver):
         for field_name, value in locomotion_values.items():
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{field_name} must be finite and positive")
-        if self.locomotion_max_wheel_speed_radps > ZERITH_H1_PRO_MAX_WHEEL_SPEED_RADPS:
-            raise ValueError(
-                "locomotion_max_wheel_speed_radps exceeds the project safety ceiling"
-            )
         max_feasible_vx = self.wheel_radius_m * self.locomotion_max_wheel_speed_radps
         if locomotion_max_vx_mps > max_feasible_vx:
             raise ValueError("locomotion_max_vx_mps exceeds the wheel-speed limit")
@@ -1188,6 +1185,11 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 raise JointCommandValidationError(message)
 
             actuator_specs = specs_by_name(ZERITH_H1_PRO_ACTUATOR_SPECS)
+            for name in requested_wheels:
+                actuator_specs[name] = replace(
+                    actuator_specs[name],
+                    max_velocity=self.locomotion_max_wheel_speed_radps,
+                )
             unknown_actuators = [
                 name for name in command.name if name not in actuator_specs
             ]

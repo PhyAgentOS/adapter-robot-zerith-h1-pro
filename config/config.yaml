@@ -48,6 +48,7 @@ wheel_radius_m: 0.0835
 wheel_track_width_m: 0.379
 locomotion_max_vx_mps: 0.30
 locomotion_max_wz_radps: 1.00
+# Configurable wheel-speed limit in rad/s; 5.0 is a default, not a fixed ceiling.
 locomotion_max_wheel_speed_radps: 5.0
 locomotion_command_timeout_seconds: 0.25
 
