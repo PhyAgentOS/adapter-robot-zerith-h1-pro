@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import logging
 import math
@@ -66,8 +67,83 @@ class LocomotionCommandValidationError(ValueError):
     """A LocomotionCommand was rejected before any chassis SDK write."""
 
 
+MOTOR_ERROR_FLAG_BITS: tuple[tuple[int, str], ...] = (
+    (1 << 0, "MOTOR_ERROR_DISCONNECTED"),
+    (1 << 1, "MOTOR_ERROR_OVERVOLTAGE"),
+    (1 << 2, "MOTOR_ERROR_UNDERVOLTAGE"),
+    (1 << 3, "MOTOR_ERROR_OVERHEAT"),
+    (1 << 4, "MOTOR_ERROR_BLOCKED"),
+    (1 << 5, "MOTOR_ERROR_OVERCURRENT"),
+    (1 << 6, "MOTOR_ERROR_COMM_LOSS"),
+    (1 << 7, "MOTOR_ERROR_OVERLOAD"),
+    (1 << 8, "MOTOR_ERROR_BATTERY_LOW"),
+    (1 << 9, "MOTOR_ERROR_OVERSPEED"),
+    (1 << 10, "MOTOR_ERROR_ENCODER_FAULT"),
+    (1 << 11, "MOTOR_ERROR_BRAKE_OVERVOLTAGE"),
+    (1 << 12, "MOTOR_ERROR_DRIVER_FAULT"),
+    (1 << 13, "MOTOR_ERROR_COIL_OVERTEMP"),
+    (1 << 14, "MOTOR_ERROR_MOS_OVERTEMP"),
+    (1 << 15, "MOTOR_ERROR_OTHER"),
+)
+
+
+def decode_motor_error_flag(flag: int) -> list[str]:
+    """Decode a Zerith H1 Pro Motor_Error_State bitmask into flag names."""
+    value = int(flag)
+    if value == 0:
+        return []
+    names = [name for bit, name in MOTOR_ERROR_FLAG_BITS if value & bit]
+    unknown = value & ~0xFFFF
+    if unknown:
+        names.append(f"UNKNOWN_BITS(0x{unknown:x})")
+    return names
+
+
+def format_motor_error_flag(flag: int) -> str:
+    """Format a motor Error_flag integer with hex and decoded bit names."""
+    value = int(flag)
+    names = decode_motor_error_flag(value)
+    if not names:
+        return "0"
+    return f"{value} [0x{value:04x}: {'|'.join(names)}]"
+
+
+def format_motor_error_flags(error_flags: dict[str, int]) -> str:
+    return ", ".join(
+        f"{name}={format_motor_error_flag(flag)}"
+        for name, flag in sorted(error_flags.items())
+    )
+
+
 class ActuatorWriteError(RuntimeError):
     """One or more non-wheel actuator SDK writes failed."""
+
+
+class ControlModeLostError(RuntimeError):
+    """A follower command was rejected because the action control mode was lost."""
+
+    def __init__(
+        self,
+        current_mode: str,
+        *,
+        init_state: str | None = None,
+        error_flags: dict[str, int] | None = None,
+    ) -> None:
+        self.current_mode = str(current_mode)
+        self.init_state = init_state
+        self.error_flags = dict(error_flags or {})
+        details = [f"control mode lost: current_mode={self.current_mode!r}"]
+        if init_state is not None:
+            details.append(f"init_state={init_state}")
+        if self.error_flags:
+            details.append(
+                "motor Error_flag: " + format_motor_error_flags(self.error_flags)
+            )
+        super().__init__("; ".join(details))
+
+
+class RobotDisconnectedError(RuntimeError):
+    """The SDK reports the follower robot is no longer connected."""
 
 
 class ChassisModeUnavailableError(RuntimeError):
@@ -138,6 +214,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
         cameras: list[ZerithCameraStreamConfig] | None = None,
         image_fps: int = 30,
         joint_fps: int = 100,
+        use_dedicated_gripper_api: bool = False,
     ) -> None:
         self.sdk_root = sdk_root
         self.robot_ip = robot_ip
@@ -145,6 +222,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
         self.init_on_connect = init_on_connect
         self.control_mode = sdk.normalize_mode_name(control_mode)
         self.switch_mode_on_connect = switch_mode_on_connect
+        self.use_dedicated_gripper_api = bool(use_dedicated_gripper_api)
         self.camera_grpc_target = camera_grpc_target
         self.cameras = cameras
         self.image_fps = image_fps
@@ -205,11 +283,16 @@ class ZerithH1ProDriver(BaseRobotDriver):
         self._stop_bg_threads = False
         self._joint_lock = threading.Lock()
         self._latest_joint_snapshot: JointState | None = None
+        self._state_seq = 0
+        self._consecutive_read_failures = 0
+        self._last_error_flags: dict[str, int] = {}
         self._camera_lock = threading.Lock()
         self._latest_camera_frames: dict[str, Any] = {}
         self._lifecycle_lock = threading.RLock()
         self._control_mode_lock = threading.RLock()
         self._locomotion_lock = threading.Lock()
+        # Serializes every native self._robot.* call across worker/lifecycle threads.
+        self._sdk_lock = threading.RLock()
         self._disconnecting = False
         self._lifecycle_command_active = False
         self._last_locomotion_command_at: float | None = None
@@ -264,16 +347,23 @@ class ZerithH1ProDriver(BaseRobotDriver):
     def supported_control_modes(cls) -> list[str]:
         return list(sdk.MODE_NAME_TO_SDK_ATTR.keys())
 
+    def _sdk_guard(self) -> Any:
+        """Return the SDK lock, tolerating lightweight drivers built via __new__."""
+        lock = getattr(self, "_sdk_lock", None)
+        return lock if lock is not None else nullcontext()
+
     def get_current_control_mode(self) -> str:
         if self._robot is None:
             raise RuntimeError("Robot is not connected. Call connect() first.")
-        mode_value = self._robot.getCurrentMode()
+        with self._sdk_guard():
+            mode_value = self._robot.getCurrentMode()
         return sdk.mode_name_from_value(int(mode_value), self._sdk)
 
     def get_init_state(self) -> str:
         if self._robot is None:
             raise RuntimeError("Robot is not connected. Call connect() first.")
-        value = int(self._robot.getInitState())
+        with self._sdk_guard():
+            value = int(self._robot.getInitState())
         enum_cls = self._sdk.InitState
         for name in _INIT_STATE_NAMES:
             if value == int(getattr(enum_cls, name)):
@@ -310,7 +400,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 operation="等待 robot_init 完成后执行 deinit",
             )
         if state == "Init_Complete":
-            if not bool(robot.robot_deinit()):
+            with self._sdk_guard():
+                deinit_ok = bool(robot.robot_deinit())
+            if not deinit_ok:
                 state = self.get_init_state()
                 if state not in {"Deinitializing", *_DEINITIALIZED_STATES}:
                     raise RuntimeError(
@@ -364,7 +456,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
             )
         if state not in _INITIALIZABLE_STATES:
             raise RuntimeError(f"无法从 init_state={state} 执行 robot_init")
-        if not bool(robot.robot_init()):
+        with self._sdk_guard():
+            init_ok = bool(robot.robot_init())
+        if not init_ok:
             state = self.get_init_state()
             if state not in {"Initializing", "Init_Complete"}:
                 raise RuntimeError(f"H1 robot_init 失败，当前 init_state={state}")
@@ -424,7 +518,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
         enum_attr = sdk.MODE_NAME_TO_SDK_ATTR[mode_name]
         enum_value = getattr(self._sdk.MotorControlMode, enum_attr)
 
-        if not bool(self._robot.switchControlMode(enum_value)):
+        with self._sdk_guard():
+            switched = bool(self._robot.switchControlMode(enum_value))
+        if not switched:
             raise RuntimeError(
                 f"切换控制模式失败: {mode_name}，当前模式={current}，"
                 f"init_state={self.get_init_state()}"
@@ -456,54 +552,124 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 )
             time.sleep(max(poll_interval, 0.01))
 
+    def _read_joint_state_once(self) -> bool:
+        """Read one fresh joint sample; return False when no motor could be read."""
+        if self._robot is None:
+            return False
+
+        cache = getattr(self, "_state_cache", None)
+        cached_positions = position_by_name(cache) if cache is not None else {}
+        previous_error_flags = dict(getattr(self, "_last_error_flags", {}))
+        error_flags = dict(previous_error_flags)
+
+        names: list[str] = []
+        positions: list[float] = []
+        velocities: list[float] = []
+        ok_count = 0
+        motor_total = 0
+        motor_ok = 0
+
+        try:
+            with self._sdk_guard():
+                for name in self._actuator_order:
+                    info = None
+                    try:
+                        if name in WHEEL_ACTUATORS:
+                            ok, info = self._robot.getChassisState(
+                                self._enum_map[name]
+                            )
+                        else:
+                            motor_total += 1
+                            ok, info = self._robot.getMotorState(self._enum_map[name])
+                    except Exception as exc:
+                        logger.error("读取 %s 状态异常: %s", name, exc)
+                        ok = False
+
+                    if not bool(ok) or info is None:
+                        # Preserve array/shape compatibility but never advance the
+                        # sequence from stale cached values.
+                        names.append(name)
+                        positions.append(cached_positions.get(name, 0.0))
+                        velocities.append(0.0)
+                        continue
+
+                    ok_count += 1
+                    if name not in WHEEL_ACTUATORS:
+                        motor_ok += 1
+                        error_flag = int(getattr(info, "Error_flag", 0) or 0)
+                        previous_flag = previous_error_flags.get(name, 0)
+                        if error_flag != previous_flag:
+                            if error_flag:
+                                logger.error(
+                                    "H1 Pro 电机 %s 报告 Error_flag=%s (原=%s)。",
+                                    name,
+                                    format_motor_error_flag(error_flag),
+                                    format_motor_error_flag(previous_flag),
+                                )
+                            else:
+                                logger.warning(
+                                    "H1 Pro 电机 %s Error_flag 已清除 (原=%s)。",
+                                    name,
+                                    format_motor_error_flag(previous_flag),
+                                )
+                        error_flags[name] = error_flag
+
+                    field = ACTUATOR_CONTROL_FIELD.get(name, "position")
+                    if field == "speed":
+                        position = float(info.Position_Actual)
+                        velocity = float(info.Speed_Actual)
+                    elif name == LIFT_ACTUATOR:
+                        position = lift_sdk_to_m(float(info.Position_Actual))
+                        velocity = float(info.Speed_Actual)
+                    elif name in GRIPPER_ACTUATORS:
+                        position = gripper_sdk_to_m(float(info.Position_Actual))
+                        velocity = gripper_sdk_velocity_to_mps(
+                            float(info.Speed_Actual)
+                        )
+                    else:
+                        position = float(info.Position_Actual)
+                        velocity = float(info.Speed_Actual)
+                    names.append(name)
+                    positions.append(position)
+                    velocities.append(velocity)
+        except Exception as exc:
+            logger.error("H1 Pro 关节采集线程异常: %s", exc)
+
+        all_motor_reads_failed = motor_total > 0 and motor_ok == 0
+        if all_motor_reads_failed or ok_count == 0:
+            failures = int(getattr(self, "_consecutive_read_failures", 0)) + 1
+            self._consecutive_read_failures = failures
+            self._last_error_flags = error_flags
+            logger.error(
+                "H1 Pro 单周期所有电机状态读取失败 (连续 %d 次)；保留上一帧快照。",
+                failures,
+            )
+            return False
+
+        self._consecutive_read_failures = 0
+        self._last_error_flags = error_flags
+        state = JointState(
+            name=names,
+            position=positions,
+            velocity=velocities,
+            effort=[],
+        )
+        self._state_cache = state
+        joint_lock = getattr(self, "_joint_lock", None)
+        snapshot_context = joint_lock if joint_lock is not None else nullcontext()
+        with snapshot_context:
+            self._latest_joint_snapshot = state
+            self._state_seq = int(getattr(self, "_state_seq", 0)) + 1
+        return True
+
     def _joint_loop(self) -> None:
         logger.info("Zerith H1 Pro 关节状态采集线程已启动。")
         while not self._stop_bg_threads:
             try:
-                if self._robot is not None:
-                    cached_positions = (
-                        position_by_name(self._state_cache) if self._state_cache is not None else {}
-                    )
-                    names: list[str] = []
-                    positions: list[float] = []
-                    velocities: list[float] = []
-                    for name in self._actuator_order:
-                        if name in WHEEL_ACTUATORS:
-                            ok, info = self._robot.getChassisState(self._enum_map[name])
-                        else:
-                            ok, info = self._robot.getMotorState(self._enum_map[name])
-                        if not bool(ok):
-                            names.append(name)
-                            positions.append(cached_positions.get(name, 0.0))
-                            velocities.append(0.0)
-                            continue
-
-                        field = ACTUATOR_CONTROL_FIELD.get(name, "position")
-                        if field == "speed":
-                            position = float(info.Position_Actual)
-                            velocity = float(info.Speed_Actual)
-                        elif name == LIFT_ACTUATOR:
-                            position = lift_sdk_to_m(float(info.Position_Actual))
-                            velocity = float(info.Speed_Actual)
-                        elif name in GRIPPER_ACTUATORS:
-                            position = gripper_sdk_to_m(float(info.Position_Actual))
-                            velocity = gripper_sdk_velocity_to_mps(
-                                float(info.Speed_Actual)
-                            )
-                        else:
-                            position = float(info.Position_Actual)
-                            velocity = float(info.Speed_Actual)
-                        names.append(name)
-                        positions.append(position)
-                        velocities.append(velocity)
-
-                    state = JointState(name=names, position=positions, velocity=velocities, effort=[])
-                    self._state_cache = state
-                    with self._joint_lock:
-                        self._latest_joint_snapshot = state
+                self._read_joint_state_once()
             except Exception as e:
                 logger.error("H1 Pro 关节采集线程异常: %s", e)
-            time.sleep(1.0 / self.joint_fps)
+            time.sleep(1.0 / max(self.joint_fps, 1))
 
     def _record_wheels_stopped_locked(self, *, timeout_latched: bool = False) -> None:
         self._last_locomotion_command_at = None
@@ -572,18 +738,19 @@ class ZerithH1ProDriver(BaseRobotDriver):
         robot = self._robot
         if robot is None:
             raise RuntimeError("Robot is not connected. Call connect() first.")
-        self._require_low_level_for_chassis_write_locked(operation)
-        if speed != 0.0:
-            # Once a non-zero native call is attempted, physical motion must be
-            # considered possible until a complete two-wheel zero is confirmed.
-            self._locomotion_active = True
-            self._last_locomotion_command_at = (
-                time.monotonic() - self.locomotion_command_timeout_seconds - 1.0
-            )
-            self._locomotion_timeout_latched = False
-        control = self._sdk.Motor_Control()
-        control.Speed = float(speed)
-        return bool(robot.setChassis_low(self._wheel_enum_map[name], control))
+        with self._sdk_guard():
+            self._require_low_level_for_chassis_write_locked(operation)
+            if speed != 0.0:
+                # Once a non-zero native call is attempted, physical motion must be
+                # considered possible until a complete two-wheel zero is confirmed.
+                self._locomotion_active = True
+                self._last_locomotion_command_at = (
+                    time.monotonic() - self.locomotion_command_timeout_seconds - 1.0
+                )
+                self._locomotion_timeout_latched = False
+            control = self._sdk.Motor_Control()
+            control.Speed = float(speed)
+            return bool(robot.setChassis_low(self._wheel_enum_map[name], control))
 
     def _best_effort_zero_wheels_locked(self) -> bool:
         if self._robot is None:
@@ -624,28 +791,29 @@ class ZerithH1ProDriver(BaseRobotDriver):
             raise RuntimeError("Robot is not connected. Call connect() first.")
 
         failures: list[str] = []
-        for name, speed in (
-            ("wheel_left", float(left)),
-            ("wheel_right", float(right)),
-        ):
-            try:
-                if not self._set_chassis_low_confirmed_locked(
-                    name,
-                    speed,
-                    operation=f"wheel write for {name}",
-                ):
-                    failures.append(f"{name}: SDK returned false")
-            except ChassisModeUnavailableError as exc:
-                if complete_stop_requested:
-                    self._raise_stop_unconfirmed_locked(
-                        f"wheel stop write for {name}",
-                        cause=exc,
-                    )
-                raise
-            except ChassisStopUnconfirmedError:
-                raise
-            except Exception as exc:
-                failures.append(f"{name}: {exc}")
+        with self._sdk_guard():
+            for name, speed in (
+                ("wheel_left", float(left)),
+                ("wheel_right", float(right)),
+            ):
+                try:
+                    if not self._set_chassis_low_confirmed_locked(
+                        name,
+                        speed,
+                        operation=f"wheel write for {name}",
+                    ):
+                        failures.append(f"{name}: SDK returned false")
+                except ChassisModeUnavailableError as exc:
+                    if complete_stop_requested:
+                        self._raise_stop_unconfirmed_locked(
+                            f"wheel stop write for {name}",
+                            cause=exc,
+                        )
+                    raise
+                except ChassisStopUnconfirmedError:
+                    raise
+                except Exception as exc:
+                    failures.append(f"{name}: {exc}")
 
         if failures:
             stop_confirmed = self._best_effort_zero_wheels_locked()
@@ -839,14 +1007,20 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 self._connect_locked()
 
     def _connect_locked(self) -> None:
-        if self.is_follower and self.control_mode != "low_level":
-            raise ValueError("follower control_mode must be low_level")
+        if self.is_follower and self.control_mode not in _ACTION_SUPPORTED_MODES:
+            raise ValueError(
+                "follower control_mode must be one of: "
+                + ", ".join(sorted(_ACTION_SUPPORTED_MODES))
+            )
         with self._locomotion_lock:
             self._disconnecting = False
 
-        if self._robot is not None and bool(self._robot.isRobotConnected()):
-            logger.warning("Robot is already connected.")
-            return
+        if self._robot is not None:
+            with self._sdk_guard():
+                already_connected = bool(self._robot.isRobotConnected())
+            if already_connected:
+                logger.warning("Robot is already connected.")
+                return
 
         if sys.version_info[:2] != (3, 12):
             logger.warning(
@@ -858,7 +1032,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
         self._robot = (
             self._sdk.H1Robot(self.robot_ip) if self.robot_ip else self._sdk.H1Robot()
         )
-        if not bool(self._robot.robot_connect()):
+        with self._sdk_guard():
+            connected = bool(self._robot.robot_connect())
+        if not connected:
             self._robot = None
             raise RuntimeError("H1 robot_connect 失败。")
 
@@ -873,9 +1049,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
             else:
                 current = self.get_current_control_mode()
 
-            if self.is_follower and current != "low_level":
+            if self.is_follower and current != self.control_mode:
                 raise RuntimeError(
-                    "follower control requires actual mode low_level; "
+                    f"follower control requires actual mode {self.control_mode}; "
                     f"current mode is {current}"
                 )
             if current == "low_level":
@@ -941,7 +1117,8 @@ class ZerithH1ProDriver(BaseRobotDriver):
 
         positions: list[float] = []
         for actuator in actuator_names:
-            ok, info = self._robot.getMotorState(self._enum_map[actuator])
+            with self._sdk_guard():
+                ok, info = self._robot.getMotorState(self._enum_map[actuator])
             if not bool(ok):
                 raise RuntimeError(f"读取生命周期位姿起点失败: {actuator}")
 
@@ -1029,7 +1206,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
 
         locomotion_stop_failed = False
         disconnect_mode: str | None = None
+        disconnect_init_state: str | None = None
         if self._robot is not None:
+            disconnect_init_state = self._best_effort_init_state()
             try:
                 disconnect_mode = self.get_current_control_mode()
             except Exception:
@@ -1040,7 +1219,37 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 with self._locomotion_lock:
                     self._chassis_stop_unconfirmed = True
             else:
-                if disconnect_mode == "low_level":
+                if disconnect_init_state == "Error_State":
+                    error_flags = self._collect_nonzero_motor_error_flags()
+                    error_summary = (
+                        format_motor_error_flags(error_flags)
+                        if error_flags
+                        else "none"
+                    )
+                    with self._locomotion_lock:
+                        locomotion_may_be_active = (
+                            self._locomotion_active
+                            or self._chassis_stop_unconfirmed
+                        )
+                        if locomotion_may_be_active:
+                            self._chassis_stop_unconfirmed = True
+                        else:
+                            self._record_wheels_stopped_locked()
+                    if locomotion_may_be_active:
+                        locomotion_stop_failed = True
+                        logger.critical(
+                            "底盘可能仍在活动，但机器人已处于 Error_State（motor Error_flag: %s）；"
+                            "拒绝发送底盘停车命令，必须使用物理急停。",
+                            error_summary,
+                        )
+                    else:
+                        logger.warning(
+                            "机器人已处于 Error_State（mode=%s, motor Error_flag: %s）且底盘未活动，"
+                            "跳过底盘停车与复位动作。",
+                            disconnect_mode,
+                            error_summary,
+                        )
+                elif disconnect_mode == "low_level":
                     for attempt in range(1, 4):
                         try:
                             self.stop_locomotion()
@@ -1090,7 +1299,8 @@ class ZerithH1ProDriver(BaseRobotDriver):
         if (
             self._robot is not None
             and self.is_follower
-            and disconnect_mode == "low_level"
+            and disconnect_mode in _ACTION_SUPPORTED_MODES
+            and disconnect_init_state != "Error_State"
             and not locomotion_stop_failed
         ):
             self._lifecycle_command_active = True
@@ -1127,8 +1337,10 @@ class ZerithH1ProDriver(BaseRobotDriver):
             ) from lifecycle_failure
 
     def get_state(self) -> JointState:
-        with self._joint_lock:
-            snapshot = self._latest_joint_snapshot
+        joint_lock = getattr(self, "_joint_lock", None)
+        state_context = joint_lock if joint_lock is not None else nullcontext()
+        with state_context:
+            snapshot = getattr(self, "_latest_joint_snapshot", None)
         if snapshot is not None:
             return snapshot
 
@@ -1136,8 +1348,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
         if self._robot is None:
             raise RuntimeError("Robot is not connected. Call connect() first.")
 
-        if self._state_cache is not None:
-            return self._state_cache
+        cache = getattr(self, "_state_cache", None)
+        if cache is not None:
+            return cache
 
         return JointState(
             name=list(self._actuator_order),
@@ -1146,12 +1359,73 @@ class ZerithH1ProDriver(BaseRobotDriver):
             effort=[],
         )
 
+    def get_state_with_seq(self) -> tuple[JointState, int]:
+        """Return the latest fresh joint snapshot together with its monotonic seq."""
+        joint_lock = getattr(self, "_joint_lock", None)
+        state_context = joint_lock if joint_lock is not None else nullcontext()
+        with state_context:
+            snapshot = self._latest_joint_snapshot
+            sequence = int(getattr(self, "_state_seq", 0))
+        if snapshot is not None:
+            return snapshot, sequence
+        return self.get_state(), sequence
+
+    def _best_effort_init_state(self) -> str | None:
+        try:
+            return self.get_init_state()
+        except Exception:
+            return None
+
+    def _collect_nonzero_motor_error_flags(self) -> dict[str, int]:
+        """Best-effort scan of native motor Error_flag values for diagnostics."""
+        flags: dict[str, int] = {
+            name: int(flag)
+            for name, flag in getattr(self, "_last_error_flags", {}).items()
+            if int(flag) != 0
+        }
+        robot = self._robot
+        if robot is None:
+            return flags
+        with self._sdk_guard():
+            for name in self._actuator_order:
+                if name in WHEEL_ACTUATORS:
+                    continue
+                enum_value = self._enum_map.get(name)
+                if enum_value is None:
+                    continue
+                try:
+                    ok, info = robot.getMotorState(enum_value)
+                except Exception as exc:
+                    logger.debug("读取 %s Error_flag 失败: %s", name, exc)
+                    continue
+                if not bool(ok) or info is None:
+                    continue
+                error_flag = int(getattr(info, "Error_flag", 0) or 0)
+                if error_flag != 0:
+                    flags[name] = error_flag
+        return flags
+
     def set_command(self, command: JointCommand) -> None:
         with self._control_mode_lock:
             if self._disconnecting and not self._lifecycle_command_active:
                 raise RuntimeError("Robot is disconnecting; commands are rejected.")
             if self._robot is None:
                 raise RuntimeError("Robot is not connected. Call connect() first.")
+
+            if getattr(self, "is_follower", False):
+                with self._sdk_guard():
+                    connected_method = getattr(
+                        self._robot, "isRobotConnected", None
+                    )
+                    connected = (
+                        True
+                        if not callable(connected_method)
+                        else bool(connected_method())
+                    )
+                if not connected:
+                    raise RobotDisconnectedError(
+                        "follower robot is disconnected; joint command rejected"
+                    )
 
             named_wheels = WHEEL_ACTUATORS & set(command.name)
             if named_wheels and not command.velocity:
@@ -1233,7 +1507,13 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         mode=current_mode,
                     )
             if current_mode not in _ACTION_SUPPORTED_MODES:
-                if not self._non_action_mode_warned:
+                if getattr(self, "is_follower", False):
+                    raise ControlModeLostError(
+                        current_mode,
+                        init_state=self._best_effort_init_state(),
+                        error_flags=self._collect_nonzero_motor_error_flags(),
+                    )
+                if not getattr(self, "_non_action_mode_warned", False):
                     logger.warning(
                         "当前模式 %s 不执行 motor-level command。"
                         "可切换到 low_level 或 gravity_compensation_level。",
@@ -1249,6 +1529,32 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 safe_command.name,
                 safe_command.velocity,
             )
+            effort_by_name = field_by_name(
+                safe_command.name,
+                safe_command.effort,
+            )
+            kp_by_name = field_by_name(
+                safe_command.name,
+                safe_command.kp,
+            )
+            kd_by_name = field_by_name(
+                safe_command.name,
+                safe_command.kd,
+            )
+            zero_stiffness_arm_joints = [
+                name
+                for name, kp_val in kp_by_name.items()
+                if name not in WHEEL_ACTUATORS
+                and name not in GRIPPER_ACTUATORS
+                and float(kp_val) == 0.0
+                and float(effort_by_name.get(name, 0.0)) == 0.0
+            ]
+            if zero_stiffness_arm_joints:
+                raise JointCommandValidationError(
+                    "refusing kp=0.0 with effort=0.0 on load-bearing actuators "
+                    "(use -1.0 or omit kp for firmware defaults): "
+                    + ", ".join(zero_stiffness_arm_joints)
+                )
 
             wheel_names = WHEEL_ACTUATORS & set(safe_command.name)
             if wheel_names:
@@ -1289,36 +1595,65 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         self._chassis_stop_unconfirmed = False
 
             failed: list[str] = []
-            for name in safe_command.name:
-                if name in WHEEL_ACTUATORS:
-                    continue
-                enum_value = self._enum_map.get(name)
-                if enum_value is None or name not in position_by_name:
-                    continue
+            use_dedicated_gripper_api = bool(
+                getattr(self, "use_dedicated_gripper_api", False)
+            )
+            with self._sdk_guard():
+                for name in safe_command.name:
+                    if name in WHEEL_ACTUATORS:
+                        continue
+                    enum_value = self._enum_map.get(name)
+                    if enum_value is None or name not in position_by_name:
+                        continue
 
-                limits = ACTUATOR_LIMITS.get(name)
-                if limits is None:
-                    logger.warning(
-                        "No actuator limit configured for %s; skipping command.",
-                        name,
-                    )
-                    continue
-                lo, hi = limits
-                value = max(min(float(position_by_name[name]), hi), lo)
+                    limits = ACTUATOR_LIMITS.get(name)
+                    if limits is None:
+                        logger.warning(
+                            "No actuator limit configured for %s; skipping command.",
+                            name,
+                        )
+                        continue
+                    lo, hi = limits
+                    value = max(min(float(position_by_name[name]), hi), lo)
 
-                ctrl = self._sdk.Motor_Control()
-                if name == LIFT_ACTUATOR:
-                    ctrl.Position = lift_m_to_sdk(value)
-                elif name in GRIPPER_ACTUATORS:
-                    ctrl.Position = gripper_m_to_sdk(value)
-                else:
-                    ctrl.Position = value
+                    ctrl = self._sdk.Motor_Control()
+                    if name == LIFT_ACTUATOR:
+                        ctrl.Position = lift_m_to_sdk(value)
+                    elif name in GRIPPER_ACTUATORS:
+                        ctrl.Position = gripper_m_to_sdk(value)
+                    else:
+                        ctrl.Position = value
 
-                if not bool(self._robot.setMotorControl_low(enum_value, ctrl)):
-                    failed.append(name)
+                    if name in kp_by_name:
+                        ctrl.KP = float(kp_by_name[name])
+                    if name in kd_by_name:
+                        ctrl.KD = float(kd_by_name[name])
+                    if name in effort_by_name:
+                        ctrl.Torque = float(effort_by_name[name])
+
+                    if (
+                        name in GRIPPER_ACTUATORS
+                        and use_dedicated_gripper_api
+                        and hasattr(self._robot, "setGripper_low")
+                    ):
+                        ok = self._robot.setGripper_low(enum_value, ctrl, True)
+                    else:
+                        ok = self._robot.setMotorControl_low(enum_value, ctrl)
+                    if not bool(ok):
+                        failed.append(name)
 
             if failed:
-                logger.error("set actuator command failed for actuators: %s", failed)
-                raise ActuatorWriteError(
+                details = [
                     "setMotorControl_low failed for actuators: " + ", ".join(failed)
-                )
+                ]
+                init_state = self._best_effort_init_state()
+                if init_state is not None:
+                    details.append(f"init_state={init_state}")
+                error_flags = self._collect_nonzero_motor_error_flags()
+                if error_flags:
+                    details.append(
+                        "motor Error_flag: " + format_motor_error_flags(error_flags)
+                    )
+                message = "; ".join(details)
+                logger.error("set actuator command failed: %s", message)
+                raise ActuatorWriteError(message)

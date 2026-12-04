@@ -9,6 +9,7 @@ import time
 import traceback
 from typing import Any
 
+from .actuators import WHEEL_ACTUATORS
 from .config import load_config
 from .ipc import (
     CommandMessageValidationError,
@@ -20,6 +21,235 @@ from .ipc import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Optional JointCommand fields and their SDK defaults when the driver omits them.
+_JOINT_COMMAND_FIELDS = ("position", "velocity", "effort", "kp", "kd")
+_FIELD_DEFAULTS: dict[str, float] = {
+    "velocity": 0.0,
+    "effort": 0.0,
+    "kp": -1.0,
+    "kd": -1.0,
+}
+
+
+class ActuatorCommandBuffer:
+    """Stateful per-actuator shadow table for sparse, multi-controller input.
+
+    Sparse ``JointCommand`` payloads from independent controllers are coalesced by
+    actuator name so one cycle writes every changed actuator in a single SDK call.
+    Non-wheel position actuators are additionally filtered with a deadband and a
+    keepalive period; wheels are always forwarded because they are velocity-held.
+    """
+
+    def __init__(
+        self,
+        *,
+        position_deadband: float = 1e-5,
+        keepalive_seconds: float = 0.20,
+    ) -> None:
+        if not math.isfinite(position_deadband) or position_deadband < 0.0:
+            raise ValueError("position_deadband must be finite and non-negative")
+        if not math.isfinite(keepalive_seconds) or keepalive_seconds < 0.0:
+            raise ValueError("keepalive_seconds must be finite and non-negative")
+        self.position_deadband = float(position_deadband)
+        self.keepalive_seconds = float(keepalive_seconds)
+        self.shadow: dict[str, dict[str, float]] = {}
+        self._updated: set[str] = set()
+        self._last_sent: dict[str, dict[str, float]] = {}
+        self._last_sent_at: dict[str, float] = {}
+
+    def merge_payload(self, payload: dict[str, Any]) -> set[str]:
+        """Merge one command payload into the shadow table; latest value wins."""
+        names = list(payload.get("name", []) or [])
+        if not names:
+            return set()
+
+        field_values: dict[str, list[Any]] = {}
+        for field in _JOINT_COMMAND_FIELDS:
+            values = list(payload.get(field, []) or [])
+            if len(values) == len(names):
+                field_values[field] = values
+
+        touched: set[str] = set()
+        for index, name in enumerate(names):
+            entry = self.shadow.setdefault(name, {})
+            for field, values in field_values.items():
+                entry[field] = float(values[index])
+            touched.add(name)
+        self._updated.update(touched)
+        return touched
+
+    def drain(
+        self,
+        command_queue: Any,
+        *,
+        now: float,
+        locomotion_owner_until: float,
+        command_timeout: float,
+        on_arbitration_error: Any | None = None,
+    ) -> bool:
+        """Drain the whole command queue once; return whether a stop was seen."""
+        self._updated.clear()
+        stop_requested = False
+        while True:
+            try:
+                item = command_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            try:
+                kind, payload = item
+            except (TypeError, ValueError):
+                logger.warning("丢弃格式错误的 command_queue 消息: %r", item)
+                continue
+
+            if kind == "stop":
+                stop_requested = True
+                break
+            if kind != "command":
+                continue
+
+            try:
+                payload = arbitrate_joint_payload(
+                    payload,
+                    now=now,
+                    locomotion_owner_until=locomotion_owner_until,
+                    command_timeout=command_timeout,
+                )
+            except CommandMessageValidationError as exc:
+                if on_arbitration_error is not None:
+                    on_arbitration_error(exc)
+                else:
+                    logger.warning(
+                        "拒绝格式错误的 joint arbitration payload: %s",
+                        exc,
+                    )
+                continue
+
+            if payload.get("name"):
+                self.merge_payload(payload)
+        return stop_requested
+
+    def _effective_value(self, name: str, field: str) -> float | None:
+        entry = self.shadow.get(name, {})
+        if field in entry:
+            return entry[field]
+        previous = self._last_sent.get(name, {})
+        if field in previous:
+            return previous[field]
+        return None
+
+    def _effective_entry(self, name: str) -> dict[str, float]:
+        entry = dict(self._last_sent.get(name, {}))
+        entry.update(self.shadow.get(name, {}))
+        return entry
+
+    def select_due(self, now: float) -> list[str]:
+        """Return the actuators that must be written in this cycle."""
+        due: list[str] = []
+        for name in self.shadow:
+            if name in WHEEL_ACTUATORS:
+                # Only replay wheels while a fresh command keeps arriving so the
+                # driver's stale-locomotion watchdog can still stop them.
+                if name in self._updated or name not in self._last_sent:
+                    due.append(name)
+                continue
+
+            previous_at = self._last_sent_at.get(name)
+            if previous_at is None:
+                due.append(name)
+                continue
+
+            position = self._effective_value(name, "position")
+            previous_position = self._last_sent.get(name, {}).get("position")
+            position_changed = (
+                position is not None
+                and previous_position is not None
+                and abs(position - previous_position) > self.position_deadband
+            )
+
+            previous_entry = self._last_sent.get(name, {})
+            override_changed = False
+            for field in ("velocity", "effort", "kp", "kd"):
+                value = self._effective_value(name, field)
+                if value is None:
+                    continue
+                if value != previous_entry.get(field, _FIELD_DEFAULTS[field]):
+                    override_changed = True
+                    break
+            keepalive_due = (
+                now - previous_at
+                >= self.keepalive_seconds - 1e-12
+            )
+            if position_changed or override_changed or keepalive_due:
+                due.append(name)
+        return due
+
+    def build_command_payload(self, due_names: list[str]) -> dict[str, Any] | None:
+        """Build one merged payload containing only the due actuators."""
+        if not due_names:
+            return None
+
+        names: list[str] = []
+        positions: list[float] = []
+        for name in due_names:
+            position = self._effective_value(name, "position")
+            if position is None and name in WHEEL_ACTUATORS:
+                # A pure wheel-velocity command carries no meaningful position.
+                position = 0.0
+            if position is None:
+                continue
+            names.append(name)
+            positions.append(float(position))
+
+        if not names:
+            return None
+
+        payload: dict[str, Any] = {"name": names, "position": positions}
+        for field in ("velocity", "effort", "kp", "kd"):
+            if not any(field in self.shadow.get(name, {}) for name in names):
+                payload[field] = []
+                continue
+
+            values: list[float] = []
+            for name in names:
+                current = self._effective_value(name, field)
+                if current is None:
+                    current = _FIELD_DEFAULTS[field]
+                values.append(float(current))
+            payload[field] = values
+        return payload
+
+    def mark_sent(self, names: list[str], now: float) -> None:
+        """Record the effective command that the SDK accepted for this cycle."""
+        for name in names:
+            self._last_sent[name] = self._effective_entry(name)
+            self._last_sent_at[name] = now
+
+
+def drain_and_merge_joint_commands(
+    command_queue: Any,
+    *,
+    now: float | None = None,
+    locomotion_owner_until: float = -math.inf,
+    command_timeout: float = 0.25,
+    buffer: ActuatorCommandBuffer | None = None,
+    on_arbitration_error: Any | None = None,
+) -> tuple[dict[str, dict[str, float]], bool]:
+    """Drain every queued joint command and merge it into one shadow table.
+
+    Returns ``(shadow, stop_requested)``. The supplied ``buffer`` (or a temporary
+    one) retains the shadow across calls; the result is that same live dictionary.
+    """
+    active_buffer = buffer if buffer is not None else ActuatorCommandBuffer()
+    stop_requested = active_buffer.drain(
+        command_queue,
+        now=time.monotonic() if now is None else float(now),
+        locomotion_owner_until=locomotion_owner_until,
+        command_timeout=command_timeout,
+        on_arbitration_error=on_arbitration_error,
+    )
+    return active_buffer.shadow, stop_requested
 
 
 def arbitrate_joint_payload(
@@ -105,6 +335,8 @@ def robot_worker_main(
     output_queue: Any,
     stop_event: Any,
     locomotion_gate: Any,
+    position_deadband: float = 1e-5,
+    keepalive_seconds: float = 0.20,
 ) -> None:
     """Robot SDK worker. This process must not load the camera SDK."""
     driver = None
@@ -146,7 +378,21 @@ def robot_worker_main(
         driver.connect()
 
         period = 1.0 / max(int(config.joint_fps), 1)
+        next_deadline = time.monotonic() + period
         locomotion_owner_until = -math.inf
+        command_buffer = ActuatorCommandBuffer(
+            position_deadband=position_deadband,
+            keepalive_seconds=keepalive_seconds,
+        )
+        last_emitted_seq: int | None = None
+
+        def _on_arbitration_error(exc: Exception) -> None:
+            driver.stop_locomotion()
+            logger.warning(
+                "拒绝格式错误的 joint arbitration payload: %s",
+                exc,
+            )
+
         while True:
             if stop_event.is_set():
                 break
@@ -173,42 +419,60 @@ def robot_worker_main(
                                     + config.locomotion_command_timeout_seconds,
                                 )
 
-            try:
-                kind, payload = command_queue.get_nowait()
-            except queue.Empty:
-                pass
-            else:
-                if kind == "stop":
-                    stop_event.set()
-                    driver.stop_locomotion()
-                    break
-                if config.is_follower and kind == "command":
-                    try:
-                        payload = arbitrate_joint_payload(
-                            payload,
-                            now=time.monotonic(),
-                            locomotion_owner_until=locomotion_owner_until,
-                            command_timeout=config.locomotion_command_timeout_seconds,
-                        )
-                    except CommandMessageValidationError as exc:
-                        driver.stop_locomotion()
-                        logger.warning(
-                            "拒绝格式错误的 joint arbitration payload: %s",
-                            exc,
-                        )
-                        continue
-                    if payload.get("name"):
-                        dispatch_joint_payload(
-                            driver,
-                            payload,
-                            validation_error_type=JointCommandValidationError,
+            cycle_now = time.monotonic()
+            stop_requested = command_buffer.drain(
+                command_queue,
+                now=cycle_now,
+                locomotion_owner_until=locomotion_owner_until,
+                command_timeout=config.locomotion_command_timeout_seconds,
+                on_arbitration_error=_on_arbitration_error,
+            )
+            if stop_requested:
+                stop_event.set()
+                driver.stop_locomotion()
+                break
+
+            if config.is_follower:
+                due_names = command_buffer.select_due(cycle_now)
+                merged_payload = command_buffer.build_command_payload(due_names)
+                if merged_payload is not None:
+                    applied = dispatch_joint_payload(
+                        driver,
+                        merged_payload,
+                        validation_error_type=JointCommandValidationError,
+                    )
+                    if applied:
+                        command_buffer.mark_sent(
+                            list(merged_payload["name"]),
+                            cycle_now,
                         )
 
             if stop_event.is_set():
                 break
-            state = driver.get_state()
-            put_latest(output_queue, ("joint_state", joint_state_payload(state)))
-            stop_event.wait(period)
+
+            state_with_seq = getattr(driver, "get_state_with_seq", None)
+            if callable(state_with_seq):
+                state, state_seq = state_with_seq()
+                if state_seq != last_emitted_seq:
+                    put_latest(
+                        output_queue,
+                        ("joint_state", joint_state_payload(state)),
+                    )
+                    last_emitted_seq = state_seq
+            elif last_emitted_seq is None:
+                # Compatibility for lightweight test doubles without a sequence.
+                state = driver.get_state()
+                put_latest(output_queue, ("joint_state", joint_state_payload(state)))
+                last_emitted_seq = 0
+
+            next_deadline += period
+            now_after_work = time.monotonic()
+            if next_deadline <= now_after_work:
+                # Never burst to catch up: held work must not exceed joint_fps writes.
+                next_deadline = now_after_work + period
+            wait_seconds = max(0.0, next_deadline - time.monotonic())
+            if wait_seconds > 0.0:
+                stop_event.wait(wait_seconds)
     except BaseException:
         put_latest(output_queue, ("error", "robot", traceback.format_exc()))
         raise
@@ -233,43 +497,69 @@ def camera_worker_main(
             logger.info("未配置 cameras，相机 worker 直接退出。")
             return
 
-        cv2 = camera_io.load_cv2()
+        # Connect the native camera SDK BEFORE importing cv2 so OpenCV's system libglib
+        # does not collide with the camera SDK's bundled libgobject-2.0.so.0.
         client = camera_io.connect_client(
             config.sdk_root,
             config.camera_grpc_target or "",
         )
+        cv2 = camera_io.load_cv2()
         period = 1.0 / max(int(config.image_fps), 1)
+        last_timestamps: dict[str, Any] = {}
+        next_deadline = time.monotonic()
         while not stop_event.is_set():
+            batch: dict[str, Any] = {}
             for camera in cameras:
                 if camera.enable_color:
                     data = client.get_latest_frame(camera.name)
                     if data:
                         frame, timestamp = data
-                        payload = camera_io.build_color_payload(
-                            frame,
-                            timestamp,
-                            camera,
-                            cv2,
-                        )
-                        put_latest(output_queue, ("image", camera.output_id, payload))
+                        if (
+                            timestamp is None
+                            or last_timestamps.get(camera.output_id) != timestamp
+                        ):
+                            batch[camera.output_id] = camera_io.build_color_payload(
+                                frame,
+                                timestamp,
+                                camera,
+                                cv2,
+                            )
+                            if timestamp is not None:
+                                last_timestamps[camera.output_id] = timestamp
 
                 if camera.enable_depth and camera.depth_output_id:
                     data = client.get_latest_depth(camera.name)
                     if data:
                         depth, timestamp = data
-                        payload = camera_io.build_depth_payload(
-                            depth,
-                            timestamp,
-                            camera,
-                            cv2,
-                        )
-                        put_latest(
-                            output_queue,
-                            ("image", camera.depth_output_id, payload),
-                        )
-            time.sleep(period)
+                        if (
+                            timestamp is None
+                            or last_timestamps.get(camera.depth_output_id) != timestamp
+                        ):
+                            batch[camera.depth_output_id] = camera_io.build_depth_payload(
+                                depth,
+                                timestamp,
+                                camera,
+                                cv2,
+                            )
+                            if timestamp is not None:
+                                last_timestamps[camera.depth_output_id] = timestamp
+            if batch:
+                put_latest(output_queue, ("images", batch))
+            next_deadline += period
+            remaining = next_deadline - time.monotonic()
+            if remaining > 0.0:
+                stop_event.wait(timeout=remaining)
+            else:
+                next_deadline = time.monotonic()
     except BaseException:
         put_latest(output_queue, ("error", "camera", traceback.format_exc()))
         raise
     finally:
+        if client is not None:
+            stop = getattr(client, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    logger.exception("停止 Zerith camera client 失败。")
         client = None
