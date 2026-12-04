@@ -10,7 +10,16 @@ __all__ = [
     "ZERITH_H1_PRO_ACTUATOR_ORDER",
     "ZERITH_H1_PRO_ACTUATOR_SPECS",
     "ZerithH1ProDriver",
+    "ActuatorWriteError",
+    "ControlModeLostError",
+    "RobotDisconnectedError",
 ]
+
+_DRIVER_EXCEPTIONS = {
+    "ActuatorWriteError",
+    "ControlModeLostError",
+    "RobotDisconnectedError",
+}
 
 
 def __getattr__(name: str) -> Any:
@@ -19,6 +28,10 @@ def __getattr__(name: str) -> Any:
         from .driver import ZerithH1ProDriver
 
         return ZerithH1ProDriver
+    if name in _DRIVER_EXCEPTIONS:
+        from . import driver
+
+        return getattr(driver, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
