@@ -13,6 +13,7 @@ from forge_robot import LocomotionSpec
 
 from zerith_h1_pro.driver import (
     ActuatorWriteError,
+    ChassisStopUnconfirmedError,
     ControlModeLostError,
     JointCommandValidationError,
     RobotDisconnectedError,
@@ -1329,3 +1330,121 @@ def test_shutdown_timeout_during_sdk_connect_check_aborts_motion_writes_but_keep
     driver3.set_locomotion_command(LocomotionCommand(vx=0.0, vy=0.0, wz=0.0))
     assert robot3.chassis_calls == [(10, 0.0), (11, 0.0)]
     assert driver3._locomotion_active is False
+
+
+@pytest.mark.parametrize("input_kind", ["joint", "locomotion"])
+@pytest.mark.parametrize("fault", ["false", "exception"])
+@pytest.mark.parametrize("confirm_stop", [True, False])
+def test_wheel_write_failure_during_shutdown_is_compensated_and_reported(
+    input_kind: str, fault: str, confirm_stop: bool,
+) -> None:
+    stop_event = threading.Event()
+
+    class Robot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            super().setChassis_low(motor_id, control)
+            if len(self.chassis_calls) == 1:
+                stop_event.set()  # The SDK call was already in flight.
+                if fault == "exception":
+                    raise OSError("missing acknowledgement")
+                return False
+            return confirm_stop or motor_id != 10
+
+    robot = Robot()
+    driver = _safety_driver(robot, stop_event=stop_event)
+    buf = ActuatorCommandBuffer()
+    error = RuntimeError if confirm_stop else ChassisStopUnconfirmedError
+    message = "missing acknowledgement" if fault == "exception" else "SDK returned false"
+    with pytest.raises(error, match=message if confirm_stop else "Physical E-stop"):
+        if input_kind == "joint":
+            commands = queue.Queue()
+            payload = _command_payload(
+                ["wheel_left", "wheel_right", "right_arm_1"],
+                [0, 0, 0.2], velocity=[0.4, 0.4, 0], received_at=1.0,
+            )
+            commands.put(("command", payload))
+            _run_cycle(driver, commands, buf, 1.0)
+        else:
+            driver.set_locomotion_command(LocomotionCommand(vx=0.04, vy=0, wz=0))
+    assert [i for i, _ in robot.chassis_calls] == [10, 10, 11]
+    assert robot.chassis_calls[0][1] > 0
+    assert robot.chassis_calls[1:] == [(10, 0.0), (11, 0.0)]
+    assert not robot.motor_writes and not buf.shadow
+    assert driver.chassis_stop_unconfirmed == (not confirm_stop)
+    assert driver._locomotion_active == (not confirm_stop)
+
+
+def test_joint_backlog_yields_and_flushes_valid_arms_before_next_cycle() -> None:
+    now = [1.0]
+    wheel = _command_payload(
+        ["wheel_left", "wheel_right"], [0, 0], velocity=[0.4, 0.4], received_at=1.0,
+    )
+    q = queue.Queue(maxsize=32)
+    q.put(("command", _command_payload(["right_arm_1"], [0.2], received_at=1.0)))
+    q.put(("command", wheel))
+
+    class Driver(_RecordingDriver):
+        def set_command(self, command: JointCommand) -> None:
+            super().set_command(command)
+            if "wheel_left" in command.name:
+                now[0] += 0.021
+                if len(self.commands) < 8:  # Finite even if the drain regresses.
+                    q.put_nowait(("command", wheel))
+
+    driver = Driver()
+    buf = ActuatorCommandBuffer()
+    opts = dict(
+        command_timeout=0.25, validation_error_type=JointCommandValidationError,
+        clock=lambda: now[0], drain_seconds=0.02,
+    )
+    process_command_queue(driver, q, buf, locomotion_owner_until=-math.inf, **opts)
+    assert [cmd.name for cmd in driver.commands] == [wheel["name"], ["right_arm_1"]]
+    assert not q.empty()
+    # Next cycle, locomotion owns the wheels after a priority stop.
+    process_command_queue(driver, q, buf, locomotion_owner_until=now[0] + 0.25, **opts)
+    assert q.empty()
+    assert len(driver.commands) == 2
+
+
+@pytest.mark.parametrize("interrupted_motor", [10, 11])
+def test_acknowledged_wheel_motion_is_stopped_when_shutdown_arrives_mid_command(
+    interrupted_motor: int,
+) -> None:
+    stop_event = threading.Event()
+
+    class Robot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            super().setChassis_low(motor_id, control)
+            if motor_id == interrupted_motor:
+                stop_event.set()
+            return True
+
+    robot = Robot()
+    driver = _safety_driver(robot, stop_event=stop_event)
+    driver.set_command(JointCommand(
+        name=["wheel_left", "wheel_right", "right_arm_1"], position=[0, 0, 0.2],
+        velocity=[0.4, 0.4, 0],
+    ))
+    expected = [(10, 0.4)] if interrupted_motor == 10 else [(10, 0.4), (11, 0.4)]
+    assert robot.chassis_calls == [*expected, (10, 0.0), (11, 0.0)]
+    assert not robot.motor_writes
+    assert not driver._locomotion_active and not driver.chassis_stop_unconfirmed
+
+
+def test_combined_write_and_buffered_updates_preserve_order_and_never_replay_wheels() -> None:
+    robot = _SafetyRobot()
+    driver = _safety_driver(robot)
+    buf = ActuatorCommandBuffer()
+    q = queue.Queue()
+    for payload in (
+        _command_payload(["right_arm_1", "right_arm_2"], [0.1, 0.15], received_at=1),
+        _command_payload(["wheel_left", "wheel_right", "right_arm_1"], [0, 0, 0.2],
+                         velocity=[0.4, 0.4, 0], received_at=1),
+        _command_payload(["right_arm_1"], [0.3], received_at=1),
+    ):
+        q.put(("command", payload))
+    _run_cycle(driver, q, buf, 1.0)
+    assert robot.motor_writes == [(2, 0.2), (2, 0.3), (3, 0.15)]
+    _run_cycle(driver, q, buf, 1.21)  # Only the latest arm setpoints get a keepalive.
+    assert robot.motor_writes[3:] == [(2, 0.3), (3, 0.15)]
+    assert robot.chassis_calls == [(10, 0.4), (11, 0.4)]

@@ -284,6 +284,7 @@ def process_command_queue(
     validation_error_type: type[Exception],
     apply_commands: bool = True,
     clock: Callable[[], float] = time.monotonic,
+    drain_seconds: float = math.inf,
     stop_event: Any | None = None,
     locomotion_gate: Any | None = None,
 ) -> bool:
@@ -301,7 +302,9 @@ def process_command_queue(
     """
     gate = locomotion_gate if locomotion_gate is not None else nullcontext()
     stop_requested = False
-    while True:
+    # A busy joint producer must yield to state publication and the locomotion queue.
+    deadline = clock() + drain_seconds
+    while clock() < deadline:
         if stop_event is not None and stop_event.is_set():
             return False
 
@@ -508,6 +511,7 @@ def robot_worker_main(
                 command_timeout=config.locomotion_command_timeout_seconds,
                 validation_error_type=JointCommandValidationError,
                 apply_commands=config.is_follower,
+                drain_seconds=period,
                 stop_event=stop_event,
                 locomotion_gate=locomotion_gate,
             )

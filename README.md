@@ -79,6 +79,8 @@ The `JointCommand`/`JointState` contract retains `wheel_left` and `wheel_right` 
 
 `vx/wz` are limited before differential-drive conversion. Mixed commands exceeding wheel limits scale both wheels together to preserve curvature. Direct wheel `JointCommand` must provide both wheel velocities. Both inputs share LOW_LEVEL writes, mode locking and the watchdog. Nonzero commands must refresh faster than `locomotion_command_timeout_seconds`; explicit zero commands and `disconnect()` also send zero speed to both wheels.
 
+If a wheel write fails or its acknowledgement is lost, the driver attempts to stop both wheels and reports the original failure, even during shutdown. If the stop cannot be confirmed, it raises `ChassisStopUnconfirmedError`. Follow the physical E-stop procedure in that case.
+
 ```yaml
 wheel_radius_m: 0.0835
 wheel_track_width_m: 0.379
@@ -90,7 +92,7 @@ locomotion_command_timeout_seconds: 0.25
 
 `locomotion_max_wheel_speed_radps` is the effective limit for both locomotion and direct wheel commands. It accepts finite positive values; `5.0` is only the default, not a fixed ceiling. Configured body limits must remain feasible for the wheel geometry and limit. A higher software setting is not a manufacturer rating.
 
-Wheel radius and track width come from the delivered model. Validate effective rolling radius, steering direction and slip before hardware use. The vendored SDK calls the wheel field `Speed` without specifying units or declaring its example `±1` a hardware limit. The project currently interprets it as wheel rad/s and uses `1.0` as a conservative project limit; confirm this against `Speed_Actual` and measured position derivatives with wheels safely raised. Route the `LocomotionCommand` source directly to `locomotion_command`. Chassis commands have a separate latest-only IPC queue and take priority over at most one joint command per iteration. IPC receive time counts toward watchdog freshness, preventing stale nonzero commands from restarting the base.
+Wheel radius and track width come from the delivered model. Validate effective rolling radius, steering direction and slip before hardware use. The vendored SDK calls the wheel field `Speed` without specifying units or declaring its example `±1` a hardware limit. The project currently interprets it as wheel rad/s and uses `1.0` as a conservative project limit; confirm this against `Speed_Actual` and measured position derivatives with wheels safely raised. Route the `LocomotionCommand` source directly to `locomotion_command`. At the start of each control cycle the worker checks the separate latest-only chassis queue. It then reads joint commands for up to one control period, finishes any call already in progress, and flushes the latest buffered positions. Wheel velocities are never replayed by the position keepalive. IPC receive time counts toward watchdog freshness, preventing stale nonzero commands from restarting the base.
 
 ## Software validation
 

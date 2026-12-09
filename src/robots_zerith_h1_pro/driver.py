@@ -802,28 +802,14 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 self._raise_stop_unconfirmed_locked("chassis stop while disconnected")
             raise RuntimeError("Robot is not connected. Call connect() first.")
 
-        if not complete_stop_requested and self._is_shutdown_requested():
-            logger.info("节点已进入停机流程，放弃未开始的非零轮速写入。")
-            return False
-
         failures: list[str] = []
-        wrote_any_nonzero = False
         with self._sdk_guard():
             for name, speed in (
                 ("wheel_left", float(left)),
                 ("wheel_right", float(right)),
             ):
                 if not complete_stop_requested and self._is_shutdown_requested():
-                    if wrote_any_nonzero:
-                        stop_confirmed = self._best_effort_zero_wheels_locked()
-                        if stop_confirmed:
-                            self._record_wheels_stopped_locked()
-                        else:
-                            self._raise_stop_unconfirmed_locked(
-                                "shutdown abort chassis stop"
-                            )
-                    logger.info("节点已进入停机流程，放弃未完成的非零轮速写入。")
-                    return False
+                    break
                 try:
                     written = self._set_chassis_low_confirmed_locked(
                         name,
@@ -832,20 +818,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         abort_on_shutdown=not complete_stop_requested,
                     )
                     if written is None:
-                        if wrote_any_nonzero:
-                            stop_confirmed = self._best_effort_zero_wheels_locked()
-                            if stop_confirmed:
-                                self._record_wheels_stopped_locked()
-                            else:
-                                self._raise_stop_unconfirmed_locked(
-                                    "shutdown abort chassis stop"
-                                )
-                        logger.info("节点已进入停机流程，放弃未开始的非零轮速写入。")
-                        return False
+                        break
                     if not written:
                         failures.append(f"{name}: SDK returned false")
-                    elif speed != 0.0:
-                        wrote_any_nonzero = True
                 except ChassisModeUnavailableError as exc:
                     if complete_stop_requested:
                         self._raise_stop_unconfirmed_locked(
@@ -858,19 +833,23 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 except Exception as exc:
                     failures.append(f"{name}: {exc}")
 
-        if failures:
-            stop_confirmed = self._best_effort_zero_wheels_locked()
-            if stop_confirmed:
-                self._record_wheels_stopped_locked()
-            else:
-                self._raise_stop_unconfirmed_locked(
-                    "setChassis_low failed compensation"
-                )
-            raise RuntimeError(
-                "setChassis_low failed; wheels were commanded to stop: "
-                + "; ".join(failures)
+                if failures and not complete_stop_requested:
+                    break  # Stop the pair before issuing any more motion writes.
+
+        cancelled = not complete_stop_requested and self._is_shutdown_requested()
+        # A failed SDK call can already have moved a wheel. Its failure takes
+        # precedence over shutdown, even when no successful write was acknowledged.
+        if failures or (cancelled and self._locomotion_active):
+            detail = (
+                "setChassis_low failed: " + "; ".join(failures)
+                if failures else "shutdown during wheel write"
             )
-        return True
+            if not self._best_effort_zero_wheels_locked():
+                self._raise_stop_unconfirmed_locked(f"{detail}; compensating chassis stop")
+            self._record_wheels_stopped_locked()
+            if failures:
+                raise RuntimeError(f"{detail}; wheels were commanded to stop")
+        return not cancelled
 
     def set_locomotion_command(
         self,
