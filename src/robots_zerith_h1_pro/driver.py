@@ -1438,9 +1438,9 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 with self._locomotion_lock:
                     if self._locomotion_active or self._chassis_stop_unconfirmed:
                         self._stop_wheels_locked()
-                command = joint_command_without_wheels(command)
-                if not command.name:
+                if set(command.name) <= WHEEL_ACTUATORS:
                     return
+                command = joint_command_without_wheels(command)
 
             requested_wheels = (
                 WHEEL_ACTUATORS & set(command.name) if command.velocity else set()
@@ -1556,11 +1556,16 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 and float(effort_by_name.get(name, 0.0)) == 0.0
             ]
             if zero_stiffness_arm_joints:
-                raise JointCommandValidationError(
+                message = (
                     "refusing kp=0.0 with effort=0.0 on load-bearing actuators "
                     "(use -1.0 or omit kp for firmware defaults): "
                     + ", ".join(zero_stiffness_arm_joints)
                 )
+                if requested_wheels:
+                    with self._locomotion_lock:
+                        self._stop_wheels_locked()
+                    raise WheelCommandValidationError(message)
+                raise JointCommandValidationError(message)
 
             wheel_names = WHEEL_ACTUATORS & set(safe_command.name)
             if wheel_names:
