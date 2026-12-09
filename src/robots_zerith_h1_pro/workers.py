@@ -7,10 +7,11 @@ import math
 import queue
 import time
 import traceback
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from .actuators import WHEEL_ACTUATORS
-from .config import load_config
+from .config import ZERITH_H1_PRO_ACTUATOR_SPECS, load_config
 from .ipc import (
     CommandMessageValidationError,
     command_payload_to_joint_command,
@@ -24,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 # Optional JointCommand fields and their SDK defaults when the driver omits them.
 _JOINT_COMMAND_FIELDS = ("position", "velocity", "effort", "kp", "kd")
+_DEFAULT_VALID_ACTUATORS: frozenset[str] = frozenset(
+    spec.name for spec in ZERITH_H1_PRO_ACTUATOR_SPECS
+)
 _FIELD_DEFAULTS: dict[str, float] = {
     "velocity": 0.0,
     "effort": 0.0,
@@ -46,6 +50,7 @@ class ActuatorCommandBuffer:
         *,
         position_deadband: float = 1e-5,
         keepalive_seconds: float = 0.20,
+        valid_actuators: Collection[str] | None = _DEFAULT_VALID_ACTUATORS,
     ) -> None:
         if not math.isfinite(position_deadband) or position_deadband < 0.0:
             raise ValueError("position_deadband must be finite and non-negative")
@@ -53,31 +58,86 @@ class ActuatorCommandBuffer:
             raise ValueError("keepalive_seconds must be finite and non-negative")
         self.position_deadband = float(position_deadband)
         self.keepalive_seconds = float(keepalive_seconds)
+        self._valid_actuators: frozenset[str] | None = (
+            None if valid_actuators is None else frozenset(valid_actuators)
+        )
         self.shadow: dict[str, dict[str, float]] = {}
         self._updated: set[str] = set()
         self._last_sent: dict[str, dict[str, float]] = {}
         self._last_sent_at: dict[str, float] = {}
 
-    def merge_payload(self, payload: dict[str, Any]) -> set[str]:
-        """Merge one command payload into the shadow table; latest value wins."""
+    def _validate_and_extract_fields(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[list[str], dict[str, list[float]]]:
         names = list(payload.get("name", []) or [])
+        if not names:
+            return [], {}
+
+        if self._valid_actuators is not None:
+            unknown = [name for name in names if name not in self._valid_actuators]
+            if unknown:
+                raise ValueError(
+                    "unknown JointCommand actuators: " + ", ".join(unknown)
+                )
+
+        field_values: dict[str, list[float]] = {}
+        for field in _JOINT_COMMAND_FIELDS:
+            raw_values = list(payload.get(field, []) or [])
+            if not raw_values:
+                continue
+            if len(raw_values) != len(names):
+                raise CommandMessageValidationError(
+                    f"JointCommand field {field!r} length {len(raw_values)} "
+                    f"does not match name length {len(names)}"
+                )
+            converted: list[float] = []
+            for raw_value in raw_values:
+                try:
+                    value = float(raw_value)
+                except (TypeError, ValueError) as exc:
+                    raise CommandMessageValidationError(
+                        f"JointCommand field {field!r} contains non-numeric value: {exc}"
+                    ) from exc
+                if not math.isfinite(value):
+                    raise CommandMessageValidationError(
+                        f"JointCommand field {field!r} must contain only finite values"
+                    )
+                converted.append(value)
+            field_values[field] = converted
+
+        return names, field_values
+
+    def merge_payload(self, payload: dict[str, Any]) -> set[str]:
+        """Validate and merge one command payload into the shadow table.
+
+        Replacing each touched actuator's entry ensures omitted optional fields
+        (such as wheel ``velocity`` on a position-only stop command) do not
+        inherit stale values from earlier cycles.
+        """
+        names, field_values = self._validate_and_extract_fields(payload)
         if not names:
             return set()
 
-        field_values: dict[str, list[Any]] = {}
-        for field in _JOINT_COMMAND_FIELDS:
-            values = list(payload.get(field, []) or [])
-            if len(values) == len(names):
-                field_values[field] = values
-
         touched: set[str] = set()
         for index, name in enumerate(names):
-            entry = self.shadow.setdefault(name, {})
+            entry: dict[str, float] = {}
             for field, values in field_values.items():
-                entry[field] = float(values[index])
+                entry[field] = values[index]
+            self.shadow[name] = entry
             touched.add(name)
         self._updated.update(touched)
         return touched
+
+    def discard_rejected(self, names: Iterable[str]) -> None:
+        """Revert rejected actuators to their last accepted state or drop them."""
+        for name in names:
+            self._updated.discard(name)
+            previous = self._last_sent.get(name)
+            if previous is not None:
+                self.shadow[name] = dict(previous)
+            else:
+                self.shadow.pop(name, None)
 
     def drain(
         self,
@@ -127,22 +187,35 @@ class ActuatorCommandBuffer:
                 continue
 
             if payload.get("name"):
-                self.merge_payload(payload)
+                try:
+                    self.merge_payload(payload)
+                except CommandMessageValidationError as exc:
+                    if on_arbitration_error is not None:
+                        on_arbitration_error(exc)
+                    else:
+                        logger.warning(
+                            "拒绝格式错误的 joint command payload: %s",
+                            exc,
+                        )
+                except ValueError as exc:
+                    names = set(payload.get("name", []) or [])
+                    has_wheel_velocity = bool(
+                        (names & WHEEL_ACTUATORS) and payload.get("velocity")
+                    )
+                    if has_wheel_velocity and on_arbitration_error is not None:
+                        on_arbitration_error(exc)
+                    else:
+                        logger.warning("拒绝不安全的 joint command: %s", exc)
         return stop_requested
 
     def _effective_value(self, name: str, field: str) -> float | None:
         entry = self.shadow.get(name, {})
         if field in entry:
             return entry[field]
-        previous = self._last_sent.get(name, {})
-        if field in previous:
-            return previous[field]
         return None
 
     def _effective_entry(self, name: str) -> dict[str, float]:
-        entry = dict(self._last_sent.get(name, {}))
-        entry.update(self.shadow.get(name, {}))
-        return entry
+        return dict(self.shadow.get(name, {}))
 
     def select_due(self, now: float) -> list[str]:
         """Return the actuators that must be written in this cycle."""
@@ -172,9 +245,8 @@ class ActuatorCommandBuffer:
             override_changed = False
             for field in ("velocity", "effort", "kp", "kd"):
                 value = self._effective_value(name, field)
-                if value is None:
-                    continue
-                if value != previous_entry.get(field, _FIELD_DEFAULTS[field]):
+                effective = _FIELD_DEFAULTS[field] if value is None else value
+                if effective != previous_entry.get(field, _FIELD_DEFAULTS[field]):
                     override_changed = True
                     break
             keepalive_due = (
@@ -328,6 +400,56 @@ def dispatch_locomotion_payload(
     return received_at
 
 
+def publish_fresh_joint_state(
+    driver: Any,
+    output_queue: Any,
+    last_emitted_seq: int | None,
+) -> int | None:
+    """Publish ``joint_state`` only after the driver produces a fresh valid sample."""
+    state_with_seq = getattr(driver, "get_state_with_seq", None)
+    if callable(state_with_seq):
+        state, state_seq = state_with_seq()
+        if state_seq > 0 and state_seq != last_emitted_seq:
+            put_latest(
+                output_queue,
+                ("joint_state", joint_state_payload(state)),
+            )
+            return state_seq
+        return last_emitted_seq
+
+    if last_emitted_seq is None:
+        # Compatibility for lightweight test doubles without a sequence.
+        state = driver.get_state()
+        put_latest(output_queue, ("joint_state", joint_state_payload(state)))
+        return 0
+    return last_emitted_seq
+
+
+def dispatch_buffered_commands(
+    driver: Any,
+    command_buffer: ActuatorCommandBuffer,
+    *,
+    now: float,
+    validation_error_type: type[Exception],
+) -> bool:
+    """Dispatch due actuators from ``command_buffer`` and revert rejected entries."""
+    due_names = command_buffer.select_due(now)
+    merged_payload = command_buffer.build_command_payload(due_names)
+    if merged_payload is None:
+        return False
+    dispatched_names = list(merged_payload["name"])
+    applied = dispatch_joint_payload(
+        driver,
+        merged_payload,
+        validation_error_type=validation_error_type,
+    )
+    if applied:
+        command_buffer.mark_sent(dispatched_names, now)
+    else:
+        command_buffer.discard_rejected(dispatched_names)
+    return applied
+
+
 def robot_worker_main(
     config_path: str | None,
     command_queue: Any,
@@ -433,37 +555,21 @@ def robot_worker_main(
                 break
 
             if config.is_follower:
-                due_names = command_buffer.select_due(cycle_now)
-                merged_payload = command_buffer.build_command_payload(due_names)
-                if merged_payload is not None:
-                    applied = dispatch_joint_payload(
-                        driver,
-                        merged_payload,
-                        validation_error_type=JointCommandValidationError,
-                    )
-                    if applied:
-                        command_buffer.mark_sent(
-                            list(merged_payload["name"]),
-                            cycle_now,
-                        )
+                dispatch_buffered_commands(
+                    driver,
+                    command_buffer,
+                    now=cycle_now,
+                    validation_error_type=JointCommandValidationError,
+                )
 
             if stop_event.is_set():
                 break
 
-            state_with_seq = getattr(driver, "get_state_with_seq", None)
-            if callable(state_with_seq):
-                state, state_seq = state_with_seq()
-                if state_seq != last_emitted_seq:
-                    put_latest(
-                        output_queue,
-                        ("joint_state", joint_state_payload(state)),
-                    )
-                    last_emitted_seq = state_seq
-            elif last_emitted_seq is None:
-                # Compatibility for lightweight test doubles without a sequence.
-                state = driver.get_state()
-                put_latest(output_queue, ("joint_state", joint_state_payload(state)))
-                last_emitted_seq = 0
+            last_emitted_seq = publish_fresh_joint_state(
+                driver,
+                output_queue,
+                last_emitted_seq,
+            )
 
             next_deadline += period
             now_after_work = time.monotonic()

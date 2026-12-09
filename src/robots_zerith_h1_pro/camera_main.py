@@ -6,6 +6,7 @@ from __future__ import annotations
 import multiprocessing as mp
 import sys
 import time
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,21 @@ app = typer.Typer(
 )
 
 
+def required_camera_outputs(cameras: Sequence[Any]) -> tuple[str, ...]:
+    """Return every enabled color/depth output_id expected from the camera worker."""
+    outputs: list[str] = []
+    for camera in cameras:
+        if getattr(camera, "enable_color", False):
+            output_id = getattr(camera, "output_id", None)
+            if output_id:
+                outputs.append(str(output_id))
+        if getattr(camera, "enable_depth", False):
+            depth_output_id = getattr(camera, "depth_output_id", None)
+            if depth_output_id:
+                outputs.append(str(depth_output_id))
+    return tuple(dict.fromkeys(outputs))
+
+
 class CameraWorkerSupervisor:
     """Supervise ``camera_worker_main`` in a spawned subprocess with auto-restart.
 
@@ -47,6 +63,7 @@ class CameraWorkerSupervisor:
         *,
         config_path: str | None,
         stream_count: int,
+        required_outputs: Collection[str] | None = None,
         ctx: Any | None = None,
         initial_restart_delay_s: float = _INITIAL_RESTART_DELAY_S,
         max_restart_delay_s: float = _MAX_RESTART_DELAY_S,
@@ -55,7 +72,10 @@ class CameraWorkerSupervisor:
     ) -> None:
         self._config_path = config_path
         self._ctx = ctx if ctx is not None else mp.get_context("spawn")
-        self._stream_count = max(1, int(stream_count))
+        self._required_outputs: tuple[str, ...] = tuple(
+            dict.fromkeys(str(output_id) for output_id in (required_outputs or ()) if output_id)
+        )
+        self._stream_count = max(1, int(stream_count), len(self._required_outputs))
         self._max_drain_per_tick = max(8, self._stream_count * 4)
         self._initial_restart_delay_s = max(float(initial_restart_delay_s), 0.05)
         self._max_restart_delay_s = max(
@@ -71,6 +91,8 @@ class CameraWorkerSupervisor:
         self._restart_delay_s = self._initial_restart_delay_s
         self._next_restart_at: float | None = None
         self._last_frame_at: float | None = None
+        self._last_frame_at_by_output: dict[str, float] = {}
+        self._seen_outputs_since_spawn: set[str] = set()
         self._restart_count = 0
         self._closed = False
 
@@ -101,7 +123,12 @@ class CameraWorkerSupervisor:
         except Exception:
             pass
         self._next_restart_at = None
-        self._last_frame_at = float(self._clock())
+        spawn_time = float(self._clock())
+        self._last_frame_at = spawn_time
+        self._last_frame_at_by_output = {
+            output_id: spawn_time for output_id in self._required_outputs
+        }
+        self._seen_outputs_since_spawn.clear()
 
     def _cleanup_worker(self) -> None:
         if self._stop_event is not None:
@@ -189,13 +216,28 @@ class CameraWorkerSupervisor:
                 _, batch = message
                 if isinstance(batch, dict) and batch:
                     self._latest_images.update(batch)
-                    self._restart_delay_s = self._initial_restart_delay_s
                     self._last_frame_at = now
+                    for output_id in batch:
+                        self._last_frame_at_by_output[output_id] = now
+                        self._seen_outputs_since_spawn.add(output_id)
+                    if (
+                        not self._required_outputs
+                        or set(self._required_outputs)
+                        <= self._seen_outputs_since_spawn
+                    ):
+                        self._restart_delay_s = self._initial_restart_delay_s
             elif kind == "image":
                 _, output_id, payload = message
                 self._latest_images[output_id] = payload
-                self._restart_delay_s = self._initial_restart_delay_s
                 self._last_frame_at = now
+                self._last_frame_at_by_output[output_id] = now
+                self._seen_outputs_since_spawn.add(output_id)
+                if (
+                    not self._required_outputs
+                    or set(self._required_outputs)
+                    <= self._seen_outputs_since_spawn
+                ):
+                    self._restart_delay_s = self._initial_restart_delay_s
             elif kind == "error":
                 _, _, error_text = message
                 saw_error = True
@@ -212,7 +254,22 @@ class CameraWorkerSupervisor:
             self._handle_worker_crash(reason)
             return {}
 
-        if (
+        if self._required_outputs:
+            stale_outputs = [
+                (output_id, now - self._last_frame_at_by_output[output_id])
+                for output_id in self._required_outputs
+                if (now - self._last_frame_at_by_output[output_id])
+                > self._stale_stream_timeout_s
+            ]
+            if stale_outputs:
+                stale_detail = ", ".join(
+                    f"{output_id}={age:.1f}s" for output_id, age in stale_outputs
+                )
+                self._handle_worker_crash(
+                    f"stale stream timeout ({stale_detail})"
+                )
+                return {}
+        elif (
             self._last_frame_at is not None
             and (now - self._last_frame_at) > self._stale_stream_timeout_s
         ):
@@ -270,6 +327,7 @@ def _run_node(config_path: str | None) -> int:
     supervisor = CameraWorkerSupervisor(
         config_path=config_path,
         stream_count=len(cameras),
+        required_outputs=required_camera_outputs(cameras),
     )
     # Register with Dora before spawning the camera worker so gRPC/WebRTC
     # handshake can never stall the dataflow startup barrier.

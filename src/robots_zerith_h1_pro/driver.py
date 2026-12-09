@@ -553,18 +553,17 @@ class ZerithH1ProDriver(BaseRobotDriver):
             time.sleep(max(poll_interval, 0.01))
 
     def _read_joint_state_once(self) -> bool:
-        """Read one fresh joint sample; return False when no motor could be read."""
+        """Read one complete fresh joint sample; withhold incomplete snapshots."""
         if self._robot is None:
             return False
 
-        cache = getattr(self, "_state_cache", None)
-        cached_positions = position_by_name(cache) if cache is not None else {}
         previous_error_flags = dict(getattr(self, "_last_error_flags", {}))
         error_flags = dict(previous_error_flags)
 
         names: list[str] = []
         positions: list[float] = []
         velocities: list[float] = []
+        failed_actuators: list[str] = []
         ok_count = 0
         motor_total = 0
         motor_ok = 0
@@ -586,11 +585,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         ok = False
 
                     if not bool(ok) or info is None:
-                        # Preserve array/shape compatibility but never advance the
-                        # sequence from stale cached values.
-                        names.append(name)
-                        positions.append(cached_positions.get(name, 0.0))
-                        velocities.append(0.0)
+                        failed_actuators.append(name)
                         continue
 
                     ok_count += 1
@@ -634,16 +629,27 @@ class ZerithH1ProDriver(BaseRobotDriver):
                     velocities.append(velocity)
         except Exception as exc:
             logger.error("H1 Pro 关节采集线程异常: %s", exc)
+            failed_actuators.append("<sdk_guard>")
 
         all_motor_reads_failed = motor_total > 0 and motor_ok == 0
-        if all_motor_reads_failed or ok_count == 0:
+        if failed_actuators or all_motor_reads_failed or ok_count == 0:
             failures = int(getattr(self, "_consecutive_read_failures", 0)) + 1
             self._consecutive_read_failures = failures
             self._last_error_flags = error_flags
-            logger.error(
-                "H1 Pro 单周期所有电机状态读取失败 (连续 %d 次)；保留上一帧快照。",
-                failures,
-            )
+            if all_motor_reads_failed or ok_count == 0:
+                logger.error(
+                    "H1 Pro 单周期所有电机状态读取失败 (连续 %d 次)；保留上一帧快照。",
+                    failures,
+                )
+            else:
+                logger.error(
+                    "H1 Pro 单周期关节状态读取不完整 (失败: %s，成功 %d/%d，连续 %d 次)；"
+                    "暂不发布不完整快照，保留上一帧有效状态。",
+                    ", ".join(failed_actuators),
+                    ok_count,
+                    len(self._actuator_order),
+                    failures,
+                )
             return False
 
         self._consecutive_read_failures = 0

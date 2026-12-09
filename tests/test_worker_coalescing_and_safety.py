@@ -22,7 +22,9 @@ from zerith_h1_pro.subprocess_node import (
 )
 from zerith_h1_pro.workers import (
     ActuatorCommandBuffer,
+    dispatch_buffered_commands,
     dispatch_joint_payload,
+    publish_fresh_joint_state,
 )
 
 
@@ -712,3 +714,393 @@ def test_set_command_refuses_zero_stiffness_without_torque_on_arm_actuators() ->
         JointCommand(name=["right_arm_1"], position=[0.1], kp=[0.0], effort=[2.0])
     )
     assert len(robot.motor_calls) == 3
+
+
+class _WheelAndArmRobot(_SafetyRobot):
+    def __init__(self) -> None:
+        super().__init__(connected=True)
+        self.chassis_calls: list[tuple[int, float]] = []
+        self.motor_writes: list[tuple[int, float]] = []
+
+    def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+        self.chassis_calls.append((motor_id, float(control.Speed)))
+        return True
+
+    def setMotorControl_low(self, motor_id: int, control: _MotorControl) -> bool:
+        self.motor_calls.append(motor_id)
+        self.motor_writes.append((motor_id, float(control.Position)))
+        return True
+
+
+def _wheel_and_arm_driver(robot: _WheelAndArmRobot) -> ZerithH1ProDriver:
+    driver = _safety_driver(robot, mode="low_level")
+    driver._enum_map = {
+        "wheel_left": 10,
+        "wheel_right": 11,
+        "right_arm_1": 2,
+        "right_arm_2": 3,
+    }
+    driver._wheel_enum_map = {"wheel_left": 10, "wheel_right": 11}
+    driver._actuator_order = [
+        "wheel_left",
+        "wheel_right",
+        "right_arm_1",
+        "right_arm_2",
+    ]
+    driver.locomotion_max_wheel_speed_radps = 5.0
+    driver.locomotion_command_timeout_seconds = 0.25
+    driver._locomotion_active = False
+    driver._locomotion_timeout_latched = False
+    driver._last_locomotion_command_at = None
+    driver._chassis_stop_unconfirmed = False
+    return driver
+
+
+def test_position_only_wheel_command_stops_wheels_through_buffer_and_driver() -> None:
+    robot = _WheelAndArmRobot()
+    driver = _wheel_and_arm_driver(robot)
+    command_queue: queue.Queue = queue.Queue()
+    buffer = ActuatorCommandBuffer()
+
+    # Cycle 1: drive both wheels with nonzero velocities through the buffer.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=1.0,
+                velocity=[0.5, -0.25],
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.chassis_calls == [(10, 0.5), (11, -0.25)]
+    assert driver._locomotion_active is True
+
+    # Cycle 2: a position-only command naming both wheels (plus an arm joint)
+    # must drop the prior wheel velocity and stop locomotion via the driver.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right", "right_arm_1"],
+                [0.0, 0.0, 0.25],
+                received_at=1.02,
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.02,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    due_names = buffer.select_due(1.02)
+    payload = buffer.build_command_payload(due_names)
+    assert payload is not None
+    assert payload["velocity"] == []
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.02,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.chassis_calls == [(10, 0.5), (11, -0.25), (10, 0.0), (11, 0.0)]
+    assert robot.motor_writes == [(2, pytest.approx(0.25))]
+    assert driver._locomotion_active is False
+    assert driver._last_locomotion_command_at is None
+
+    # Cycle 3: reactivate wheels, then stop via a position-only wheel command
+    # coalesced in the same cycle with an arm command that carries a velocity.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=1.04,
+                velocity=[0.4, 0.4],
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.04,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.04,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert driver._locomotion_active is True
+
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=1.06,
+            ),
+        )
+    )
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["right_arm_2"],
+                [-0.15],
+                received_at=1.06,
+                velocity=[0.1],
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.06,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.06,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.chassis_calls[-2:] == [(10, 0.0), (11, 0.0)]
+    assert robot.motor_writes[-1] == (3, pytest.approx(-0.15))
+    assert driver._locomotion_active is False
+
+
+def test_rejected_command_does_not_block_subsequent_valid_command() -> None:
+    robot = _WheelAndArmRobot()
+    driver = _wheel_and_arm_driver(robot)
+    command_queue: queue.Queue = queue.Queue()
+    buffer = ActuatorCommandBuffer()
+
+    # Cycle 1: unknown actuator is rejected before entering the buffer.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(["unknown_actuator"], [0.1], received_at=1.0),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert "unknown_actuator" not in buffer.shadow
+    assert not dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.motor_writes == []
+
+    # Cycle 2: a valid arm command immediately reaches the SDK.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(["right_arm_1"], [0.2], received_at=1.02),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.02,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.02,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.motor_writes == [(2, pytest.approx(0.2))]
+
+    # Cycle 3: a driver-level rejection (kp=0.0 with effort=0.0 on right_arm_1)
+    # is discarded while preserving right_arm_1's previously valid state.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["right_arm_1"],
+                [0.25],
+                received_at=1.04,
+                kp=[0.0],
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.04,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert not dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.04,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert buffer.shadow["right_arm_1"] == {"position": 0.2}
+
+    # Cycle 4: the next valid command reaches the SDK immediately.
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(["right_arm_2"], [-0.3], received_at=1.06),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.06,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        buffer,
+        now=1.06,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.motor_writes == [
+        (2, pytest.approx(0.2)),
+        (3, pytest.approx(-0.3)),
+    ]
+
+    # Also verify dispatch-time rollback when pre-commit allowlist is disabled.
+    unfiltered_buffer = ActuatorCommandBuffer(valid_actuators=None)
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(["unknown_actuator"], [0.1], received_at=2.0),
+        )
+    )
+    assert not unfiltered_buffer.drain(
+        command_queue,
+        now=2.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert not dispatch_buffered_commands(
+        driver,
+        unfiltered_buffer,
+        now=2.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert "unknown_actuator" not in unfiltered_buffer.shadow
+
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(["right_arm_1"], [0.35], received_at=2.02),
+        )
+    )
+    assert not unfiltered_buffer.drain(
+        command_queue,
+        now=2.02,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+    )
+    assert dispatch_buffered_commands(
+        driver,
+        unfiltered_buffer,
+        now=2.02,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot.motor_writes[-1] == (2, pytest.approx(0.35))
+
+
+def test_worker_suppresses_startup_zeros_and_withholds_incomplete_snapshots() -> None:
+    class _PartialReadRobot:
+        def __init__(self) -> None:
+            self.fail_ids: set[int] = set()
+            self.positions = {0: 0.1, 1: 0.2}
+            self.velocities = {0: 0.05, 1: -0.04}
+            self.error_flags = {0: 0, 1: 0}
+
+        def getMotorState(self, motor_id: int):
+            if motor_id in self.fail_ids:
+                return False, None
+            return True, SimpleNamespace(
+                Position_Actual=self.positions[motor_id],
+                Speed_Actual=self.velocities[motor_id],
+                Error_flag=self.error_flags[motor_id],
+            )
+
+    robot = _PartialReadRobot()
+    driver = _joint_loop_driver(robot)  # type: ignore[arg-type]
+    output_queue: queue.Queue = queue.Queue(maxsize=4)
+    last_emitted_seq: int | None = None
+
+    # 1. At startup before any valid read, seq is 0 and worker must not emit all-zero fallback.
+    last_emitted_seq = publish_fresh_joint_state(driver, output_queue, last_emitted_seq)
+    assert last_emitted_seq is None
+    assert output_queue.empty()
+
+    # 2. A partial startup read (one motor fails) must remain withheld.
+    robot.fail_ids = {1}
+    assert driver._read_joint_state_once() is False
+    assert driver._state_seq == 0
+    assert driver._consecutive_read_failures == 1
+    last_emitted_seq = publish_fresh_joint_state(driver, output_queue, last_emitted_seq)
+    assert last_emitted_seq is None
+    assert output_queue.empty()
+
+    # 3. First complete valid read advances seq to 1 and publishes real feedback.
+    robot.fail_ids.clear()
+    assert driver._read_joint_state_once() is True
+    assert driver._state_seq == 1
+    assert driver._consecutive_read_failures == 0
+    last_emitted_seq = publish_fresh_joint_state(driver, output_queue, last_emitted_seq)
+    assert last_emitted_seq == 1
+    kind, first_payload = output_queue.get_nowait()
+    assert kind == "joint_state"
+    assert first_payload["name"] == ["right_arm_1", "right_arm_2"]
+    assert first_payload["position"] == pytest.approx([0.1, 0.2])
+    assert first_payload["velocity"] == pytest.approx([0.05, -0.04])
+
+    # 4. Partial read failure after valid sample must not fabricate cached pos + 0.0 vel.
+    robot.positions[0] = 0.15
+    robot.error_flags[0] = 8
+    robot.fail_ids = {1}
+    assert driver._read_joint_state_once() is False
+    assert driver._state_seq == 1
+    assert driver._consecutive_read_failures == 1
+    assert driver._last_error_flags == {"right_arm_1": 8, "right_arm_2": 0}
+    last_emitted_seq = publish_fresh_joint_state(driver, output_queue, last_emitted_seq)
+    assert last_emitted_seq == 1
+    assert output_queue.empty()
+
+    # 5. Once all motors read cleanly again, seq advances and worker publishes fresh state.
+    robot.fail_ids.clear()
+    robot.positions[1] = 0.25
+    robot.velocities[1] = -0.02
+    assert driver._read_joint_state_once() is True
+    assert driver._state_seq == 2
+    assert driver._consecutive_read_failures == 0
+    last_emitted_seq = publish_fresh_joint_state(driver, output_queue, last_emitted_seq)
+    assert last_emitted_seq == 2
+    kind, recovered_payload = output_queue.get_nowait()
+    assert kind == "joint_state"
+    assert recovered_payload["position"] == pytest.approx([0.15, 0.25])
+    assert recovered_payload["velocity"] == pytest.approx([0.05, -0.02])

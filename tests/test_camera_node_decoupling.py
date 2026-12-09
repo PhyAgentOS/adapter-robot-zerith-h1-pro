@@ -136,6 +136,7 @@ def test_camera_main_registers_node_before_start_and_emits_fresh_only() -> None:
     class _RecordingSupervisor:
         def __init__(self, **kwargs) -> None:
             assert kwargs["stream_count"] == 1
+            assert kwargs["required_outputs"] == ("image/high", "depth/high")
             self._batches = [
                 {"image/high": "rgb_1", "depth/high": "depth_1"},
                 {},
@@ -386,6 +387,136 @@ def test_camera_worker_supervisor_restarts_on_stale_webrtc_stream() -> None:
     assert len(spawned) == 2
     ctx.recv_conns[1].items.append(("image", "image/high", "frame_recovered"))
     assert sup.poll_fresh_images() == {"image/high": "frame_recovered"}
+    sup.shutdown()
+
+
+def test_camera_worker_supervisor_restarts_when_one_required_output_stalls(caplog) -> None:
+    now = [100.0]
+    spawned: list[Any] = []
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.items: list = []
+            self.closed = False
+
+        def poll(self, timeout: float = 0.0) -> bool:
+            return bool(self.items)
+
+        def recv(self):
+            return self.items.pop(0)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _HungProcess:
+        def __init__(self, *, target, args, name) -> None:
+            self.exitcode = None
+            self._alive = False
+            self.terminated = False
+            self.killed = False
+            spawned.append(self)
+
+        def start(self) -> None:
+            self._alive = True
+
+        def join(self, timeout=None) -> None:
+            if self.killed:
+                self._alive = False
+                self.exitcode = -9
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+            self._alive = False
+            self.exitcode = -9
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.recv_conns: list[_FakeConn] = []
+
+        def Event(self):
+            return threading.Event()
+
+        def Pipe(self, duplex: bool = False):
+            r, s = _FakeConn(), _FakeConn()
+            self.recv_conns.append(r)
+            return r, s
+
+        def Process(self, *, target, args, name):
+            return _HungProcess(target=target, args=args, name=name)
+
+    ctx = _FakeCtx()
+    sup = camera_main.CameraWorkerSupervisor(
+        config_path="zerith_h1_pro_camera.yaml",
+        stream_count=1,
+        required_outputs=("image/high", "depth/high"),
+        ctx=ctx,
+        initial_restart_delay_s=1.0,
+        max_restart_delay_s=4.0,
+        stale_stream_timeout_s=6.0,
+        clock=lambda: now[0],
+    )
+    sup.start()
+    ctx.recv_conns[0].items.append(
+        ("images", {"image/high": "rgb_0", "depth/high": "depth_0"})
+    )
+    assert sup.poll_fresh_images() == {"image/high": "rgb_0", "depth/high": "depth_0"}
+
+    # Depth stalls while RGB keeps arriving every second. Up to 6.0 s no restart yet.
+    for step in range(1, 7):
+        now[0] += 1.0
+        ctx.recv_conns[0].items.append(("images", {"image/high": f"rgb_{step}"}))
+        assert sup.poll_fresh_images() == {"image/high": f"rgb_{step}"}
+        assert sup.restart_count == 0
+
+    # At 7.0 s without depth (> 6.0 s timeout), supervisor reports depth/high and restarts.
+    with caplog.at_level("WARNING"):
+        now[0] += 1.0
+        ctx.recv_conns[0].items.append(("images", {"image/high": "rgb_7"}))
+        assert sup.poll_fresh_images() == {}
+    assert sup.restart_count == 1
+    assert spawned[0].terminated is True
+    assert spawned[0].killed is True
+    assert "depth/high" in caplog.text
+
+    # Respawn after initial 1.0 s backoff.
+    now[0] += 1.1
+    assert sup.poll_fresh_images() == {}
+    assert len(spawned) == 2
+
+    # If the restarted worker only produces RGB and never produces depth, backoff
+    # must not falsely reset before depth recovers.
+    for step in range(1, 7):
+        now[0] += 1.0
+        ctx.recv_conns[1].items.append(("images", {"image/high": f"rgb_r2_{step}"}))
+        assert sup.poll_fresh_images() == {"image/high": f"rgb_r2_{step}"}
+    now[0] += 1.0
+    ctx.recv_conns[1].items.append(("images", {"image/high": "rgb_r2_7"}))
+    assert sup.poll_fresh_images() == {}
+    assert sup.restart_count == 2
+
+    # Second restart waits doubled backoff (2.0 s), not 1.0 s.
+    now[0] += 1.1
+    assert sup.poll_fresh_images() == {}
+    assert len(spawned) == 2
+    now[0] += 1.0
+    assert sup.poll_fresh_images() == {}
+    assert len(spawned) == 3
+
+    # Once both required streams arrive again, frames emit and backoff resets.
+    ctx.recv_conns[2].items.append(
+        ("images", {"image/high": "rgb_ok", "depth/high": "depth_ok"})
+    )
+    assert sup.poll_fresh_images() == {
+        "image/high": "rgb_ok",
+        "depth/high": "depth_ok",
+    }
+    assert sup._restart_delay_s == pytest.approx(1.0)
     sup.shutdown()
 
 
