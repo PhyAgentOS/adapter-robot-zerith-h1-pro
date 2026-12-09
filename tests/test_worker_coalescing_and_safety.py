@@ -1422,3 +1422,243 @@ def test_valid_wheel_stop_is_not_dropped_by_invalid_arm_command_in_same_cycle() 
     assert robot.chassis_calls == [(10, 0.0), (11, 0.0)]
     assert driver._locomotion_active is False
     assert robot.motor_writes == []
+
+
+def test_combined_nonzero_wheel_and_unsafe_arm_matches_direct_driver_stop() -> None:
+    from zerith_h1_pro.driver import WheelCommandValidationError
+
+    # 1. Direct driver call on combined nonzero wheel + unsafe arm (kp=0.0):
+    # rejects the command, writes zero stop only, and leaves locomotion inactive.
+    direct_robot = _WheelAndArmRobot()
+    direct_driver = _wheel_and_arm_driver(direct_robot)
+    direct_driver._locomotion_active = True
+    with pytest.raises(WheelCommandValidationError, match="refusing kp=0.0"):
+        direct_driver.set_command(
+            JointCommand(
+                name=["wheel_left", "wheel_right", "right_arm_1"],
+                position=[0.0, 0.0, 0.1],
+                velocity=[0.5, -0.25, 0.0],
+                kp=[-1.0, -1.0, 0.0],
+            )
+        )
+    assert direct_robot.chassis_calls == [(10, 0.0), (11, 0.0)]
+    assert direct_robot.motor_writes == []
+    assert direct_driver._locomotion_active is False
+
+    # 2. Worker path on the exact same combined command must match direct driver:
+    # zero nonzero wheel writes, wheels stopped, locomotion inactive.
+    worker_robot = _WheelAndArmRobot()
+    worker_driver = _wheel_and_arm_driver(worker_robot)
+    worker_driver._locomotion_active = True
+    command_queue: queue.Queue = queue.Queue()
+    buffer = ActuatorCommandBuffer()
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right", "right_arm_1"],
+                [0.0, 0.0, 0.1],
+                received_at=1.0,
+                velocity=[0.5, -0.25, 0.0],
+                kp=[-1.0, -1.0, 0.0],
+            ),
+        )
+    )
+    assert not buffer.drain(
+        command_queue,
+        now=1.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        on_arbitration_error=lambda _exc: worker_driver.stop_locomotion(),
+    )
+    assert not dispatch_buffered_commands(
+        worker_driver,
+        buffer,
+        now=1.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert worker_robot.chassis_calls == direct_robot.chassis_calls
+    assert worker_robot.motor_writes == []
+    assert worker_driver._locomotion_active is False
+
+    # 3. Even when pre-commit allowlist is disabled (driver-side rejection only),
+    # nonzero wheels are dispatched atomically with arms so no nonzero speed leaks.
+    dispatch_robot = _WheelAndArmRobot()
+    dispatch_driver = _wheel_and_arm_driver(dispatch_robot)
+    dispatch_driver._locomotion_active = True
+    unfiltered_buffer = ActuatorCommandBuffer(valid_actuators=None)
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right", "unknown_actuator"],
+                [0.0, 0.0, 0.1],
+                received_at=2.0,
+                velocity=[0.5, -0.25, 0.0],
+            ),
+        )
+    )
+    assert not unfiltered_buffer.drain(
+        command_queue,
+        now=2.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        on_arbitration_error=lambda _exc: dispatch_driver.stop_locomotion(),
+    )
+    assert not dispatch_buffered_commands(
+        dispatch_driver,
+        unfiltered_buffer,
+        now=2.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert dispatch_robot.chassis_calls == [(10, 0.0), (11, 0.0)]
+    assert dispatch_robot.motor_writes == []
+    assert dispatch_driver._locomotion_active is False
+    assert "unknown_actuator" not in unfiltered_buffer.shadow
+
+
+def test_invalid_position_only_wheel_message_does_not_drop_prior_valid_stop() -> None:
+    # Case 1: valid zero-velocity wheel stop followed in the same cycle by an invalid
+    # position-only message naming wheels + unknown actuator (no velocity field).
+    for with_error_callback in (True, False):
+        robot = _WheelAndArmRobot()
+        driver = _wheel_and_arm_driver(robot)
+        driver._locomotion_active = True
+        command_queue: queue.Queue = queue.Queue()
+        buffer = ActuatorCommandBuffer()
+
+        command_queue.put_nowait(
+            (
+                "command",
+                _command_payload(
+                    ["wheel_left", "wheel_right"],
+                    [0.0, 0.0],
+                    received_at=1.0,
+                    velocity=[0.0, 0.0],
+                ),
+            )
+        )
+        command_queue.put_nowait(
+            (
+                "command",
+                _command_payload(
+                    ["wheel_left", "wheel_right", "unknown_joint"],
+                    [0.0, 0.0, 0.1],
+                    received_at=1.0,
+                ),
+            )
+        )
+        assert not buffer.drain(
+            command_queue,
+            now=1.0,
+            locomotion_owner_until=-math.inf,
+            command_timeout=0.25,
+            on_arbitration_error=(
+                (lambda _exc: driver.stop_locomotion())
+                if with_error_callback
+                else None
+            ),
+        )
+        assert dispatch_buffered_commands(
+            driver,
+            buffer,
+            now=1.0,
+            validation_error_type=JointCommandValidationError,
+        )
+        assert robot.chassis_calls == [(10, 0.0), (11, 0.0)]
+        assert driver._locomotion_active is False
+
+    # Case 2: valid position-only wheel stop followed by invalid position-only wheel+unknown.
+    robot2 = _WheelAndArmRobot()
+    driver2 = _wheel_and_arm_driver(robot2)
+    driver2._locomotion_active = True
+    command_queue2: queue.Queue = queue.Queue()
+    buffer2 = ActuatorCommandBuffer()
+    command_queue2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=2.0,
+            ),
+        )
+    )
+    command_queue2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right", "unknown_joint"],
+                [0.0, 0.0, 0.1],
+                received_at=2.0,
+            ),
+        )
+    )
+    assert not buffer2.drain(
+        command_queue2,
+        now=2.0,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        on_arbitration_error=lambda _exc: driver2.stop_locomotion(),
+    )
+    assert dispatch_buffered_commands(
+        driver2,
+        buffer2,
+        now=2.0,
+        validation_error_type=JointCommandValidationError,
+    )
+    assert robot2.chassis_calls == [(10, 0.0), (11, 0.0)]
+    assert driver2._locomotion_active is False
+
+    # Case 3: valid wheel zero-stop followed by malformed payload:
+    # with callback, error handler commits stop first; without callback, queued stop survives.
+    for with_error_callback in (True, False):
+        robot3 = _WheelAndArmRobot()
+        driver3 = _wheel_and_arm_driver(robot3)
+        driver3._locomotion_active = True
+        command_queue3: queue.Queue = queue.Queue()
+        buffer3 = ActuatorCommandBuffer()
+        command_queue3.put_nowait(
+            (
+                "command",
+                _command_payload(
+                    ["wheel_left", "wheel_right"],
+                    [0.0, 0.0],
+                    received_at=3.0,
+                    velocity=[0.0, 0.0],
+                ),
+            )
+        )
+        command_queue3.put_nowait(
+            (
+                "command",
+                {
+                    "name": ["wheel_left", "wheel_right"],
+                    "position": [0.0, 0.0],
+                    "velocity": [0.5],  # malformed length mismatch
+                    "effort": [],
+                    "kp": [],
+                    "kd": [],
+                    "received_at": 3.0,
+                },
+            )
+        )
+        assert not buffer3.drain(
+            command_queue3,
+            now=3.0,
+            locomotion_owner_until=-math.inf,
+            command_timeout=0.25,
+            on_arbitration_error=(
+                (lambda _exc: driver3.stop_locomotion())
+                if with_error_callback
+                else None
+            ),
+        )
+        dispatch_buffered_commands(
+            driver3,
+            buffer3,
+            now=3.0,
+            validation_error_type=JointCommandValidationError,
+        )
+        assert robot3.chassis_calls == [(10, 0.0), (11, 0.0)]
+        assert driver3._locomotion_active is False

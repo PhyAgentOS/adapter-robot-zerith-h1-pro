@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Collection, Iterable
 from typing import Any
 
-from .actuators import WHEEL_ACTUATORS
+from .actuators import GRIPPER_ACTUATORS, WHEEL_ACTUATORS
 from .config import ZERITH_H1_PRO_ACTUATOR_SPECS, load_config
 from .ipc import (
     CommandMessageValidationError,
@@ -116,6 +116,24 @@ class ActuatorCommandBuffer:
                 "wheel JointCommand must include wheel_left and wheel_right together"
             )
 
+        kp_values = field_values.get("kp")
+        effort_values = field_values.get("effort")
+        if kp_values is not None:
+            zero_stiffness_arm_joints = [
+                name
+                for index, name in enumerate(names)
+                if name not in WHEEL_ACTUATORS
+                and name not in GRIPPER_ACTUATORS
+                and kp_values[index] == 0.0
+                and (effort_values[index] if effort_values is not None else 0.0) == 0.0
+            ]
+            if zero_stiffness_arm_joints:
+                raise ValueError(
+                    "refusing kp=0.0 with effort=0.0 on load-bearing actuators "
+                    "(use -1.0 or omit kp for firmware defaults): "
+                    + ", ".join(zero_stiffness_arm_joints)
+                )
+
         return names, field_values
 
     def merge_payload(self, payload: dict[str, Any]) -> set[str]:
@@ -145,6 +163,20 @@ class ActuatorCommandBuffer:
         self._updated.update(touched)
         return touched
 
+    def has_pending_wheel_stop(self) -> bool:
+        """Return whether a fresh zero/position-only wheel stop is queued."""
+        updated_wheels = [
+            name
+            for name in self._updated
+            if name in WHEEL_ACTUATORS and name in self.shadow
+        ]
+        if not updated_wheels:
+            return False
+        return all(
+            self.shadow[name].get("velocity", 0.0) == 0.0
+            for name in updated_wheels
+        )
+
     def invalidate_wheels(self) -> None:
         """Clear buffered wheel state so prior speeds cannot replay after a stop."""
         for name in WHEEL_ACTUATORS:
@@ -152,6 +184,12 @@ class ActuatorCommandBuffer:
             self._updated.discard(name)
             self._last_sent.pop(name, None)
             self._last_sent_at.pop(name, None)
+
+    def invalidate_nonzero_wheels(self) -> None:
+        """Drop buffered wheel state unless a valid stop is already queued."""
+        if self.has_pending_wheel_stop():
+            return
+        self.invalidate_wheels()
 
     def discard_rejected(self, names: Iterable[str]) -> None:
         """Revert rejected actuators to their last accepted state or drop them."""
@@ -207,9 +245,10 @@ class ActuatorCommandBuffer:
                     command_timeout=command_timeout,
                 )
             except CommandMessageValidationError as exc:
-                self.invalidate_wheels()
+                self.invalidate_nonzero_wheels()
                 if on_arbitration_error is not None:
                     on_arbitration_error(exc)
+                    self.invalidate_wheels()
                 else:
                     logger.warning(
                         "拒绝格式错误的 joint arbitration payload: %s",
@@ -221,9 +260,10 @@ class ActuatorCommandBuffer:
                 try:
                     self.merge_payload(payload)
                 except CommandMessageValidationError as exc:
-                    self.invalidate_wheels()
+                    self.invalidate_nonzero_wheels()
                     if on_arbitration_error is not None:
                         on_arbitration_error(exc)
+                        self.invalidate_wheels()
                     else:
                         logger.warning(
                             "拒绝格式错误的 joint command payload: %s",
@@ -235,11 +275,18 @@ class ActuatorCommandBuffer:
                     has_wheel_velocity = bool(
                         has_wheel and payload.get("velocity")
                     )
-                    if has_wheel:
-                        self.invalidate_wheels()
-                    if has_wheel_velocity and on_arbitration_error is not None:
-                        on_arbitration_error(exc)
+                    if has_wheel_velocity:
+                        self.invalidate_nonzero_wheels()
+                        if on_arbitration_error is not None:
+                            on_arbitration_error(exc)
+                            self.invalidate_wheels()
+                        else:
+                            logger.warning("拒绝不安全的 joint command: %s", exc)
                     else:
+                        if has_wheel:
+                            # Never erase an already-queued valid wheel stop
+                            # without first committing a hardware stop.
+                            self.invalidate_nonzero_wheels()
                         logger.warning("拒绝不安全的 joint command: %s", exc)
         return stop_requested
 
@@ -460,6 +507,14 @@ def publish_fresh_joint_state(
     return last_emitted_seq
 
 
+def _is_wheel_stop_payload(payload: dict[str, Any]) -> bool:
+    """Return whether a wheel-only command payload requests stopping the chassis."""
+    velocities = payload.get("velocity") or []
+    if not velocities:
+        return True
+    return all(float(value) == 0.0 for value in velocities)
+
+
 def dispatch_buffered_commands(
     driver: Any,
     command_buffer: ActuatorCommandBuffer,
@@ -469,9 +524,13 @@ def dispatch_buffered_commands(
 ) -> bool:
     """Dispatch due actuators from ``command_buffer`` and revert rejected entries.
 
-    Wheel actuators are dispatched independently ahead of non-wheel actuators so
-    a valid chassis stop can never be discarded by an invalid arm command in the
-    same cycle, and an arm velocity field cannot pollute a position-only wheel stop.
+    Two rules are kept separate:
+    1. A valid wheel stop (zero velocity or position-only wheel command) is
+       dispatched independently ahead of non-wheel actuators so an invalid arm
+       command in the same cycle can never drop a chassis stop.
+    2. Nonzero wheel motion is dispatched together with due non-wheel actuators
+       in one atomic command so the whole batch passes driver validation before
+       any nonzero wheel speed reaches the SDK.
     """
     due_names = command_buffer.select_due(now)
     if not due_names:
@@ -480,39 +539,62 @@ def dispatch_buffered_commands(
     wheel_due = [name for name in due_names if name in WHEEL_ACTUATORS]
     non_wheel_due = [name for name in due_names if name not in WHEEL_ACTUATORS]
 
-    any_applied = False
+    wheel_payload = (
+        command_buffer.build_command_payload(wheel_due) if wheel_due else None
+    )
+
+    if wheel_payload is not None and (
+        _is_wheel_stop_payload(wheel_payload) or not non_wheel_due
+    ):
+        any_applied = False
+        wheel_names = list(wheel_payload["name"])
+        wheel_applied = dispatch_joint_payload(
+            driver,
+            wheel_payload,
+            validation_error_type=validation_error_type,
+        )
+        if wheel_applied:
+            command_buffer.mark_sent(wheel_names, now)
+            any_applied = True
+        else:
+            command_buffer.invalidate_wheels()
+
+        if non_wheel_due:
+            arm_payload = command_buffer.build_command_payload(non_wheel_due)
+            if arm_payload is not None:
+                arm_names = list(arm_payload["name"])
+                arm_applied = dispatch_joint_payload(
+                    driver,
+                    arm_payload,
+                    validation_error_type=validation_error_type,
+                )
+                if arm_applied:
+                    command_buffer.mark_sent(arm_names, now)
+                    any_applied = True
+                else:
+                    command_buffer.discard_rejected(arm_names)
+        return any_applied
+
+    merged_payload = command_buffer.build_command_payload(due_names)
+    if merged_payload is None:
+        return False
+    dispatched_names = list(merged_payload["name"])
+    applied = dispatch_joint_payload(
+        driver,
+        merged_payload,
+        validation_error_type=validation_error_type,
+    )
+    if applied:
+        command_buffer.mark_sent(dispatched_names, now)
+        return True
 
     if wheel_due:
-        wheel_payload = command_buffer.build_command_payload(wheel_due)
-        if wheel_payload is not None:
-            wheel_names = list(wheel_payload["name"])
-            wheel_applied = dispatch_joint_payload(
-                driver,
-                wheel_payload,
-                validation_error_type=validation_error_type,
-            )
-            if wheel_applied:
-                command_buffer.mark_sent(wheel_names, now)
-                any_applied = True
-            else:
-                command_buffer.invalidate_wheels()
-
+        command_buffer.invalidate_wheels()
     if non_wheel_due:
-        arm_payload = command_buffer.build_command_payload(non_wheel_due)
-        if arm_payload is not None:
-            arm_names = list(arm_payload["name"])
-            arm_applied = dispatch_joint_payload(
-                driver,
-                arm_payload,
-                validation_error_type=validation_error_type,
-            )
-            if arm_applied:
-                command_buffer.mark_sent(arm_names, now)
-                any_applied = True
-            else:
-                command_buffer.discard_rejected(arm_names)
-
-    return any_applied
+        command_buffer.discard_rejected(
+            [name for name in dispatched_names if name not in WHEEL_ACTUATORS]
+        )
+    return False
 
 
 def robot_worker_main(
