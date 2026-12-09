@@ -54,6 +54,10 @@ def _drain_output_queue(
         kind = message[0]
         if kind == "joint_state":
             latest_state_payload = message[1]
+        elif kind == "images":
+            _, batch = message
+            if isinstance(batch, dict):
+                latest_images.update(batch)
         elif kind == "image":
             _, output_id, payload = message
             latest_images[output_id] = payload
@@ -80,6 +84,23 @@ def _discard_stale_camera_images(latest_images: dict[str, Any]) -> int:
     count = len(latest_images)
     latest_images.clear()
     return count
+
+
+def _send_tick_outputs(
+    node: Any,
+    *,
+    latest_joint_state_arrow: Any | None,
+    has_fresh_joint_state: bool,
+    latest_images: dict[str, Any],
+) -> bool:
+    """Emit joint state only for a fresh worker payload; return the reset flag."""
+    if has_fresh_joint_state and latest_joint_state_arrow is not None:
+        node.send_output("joint_state", latest_joint_state_arrow)
+    if latest_images:
+        for output_id, payload in latest_images.items():
+            node.send_output(output_id, payload)
+        latest_images.clear()
+    return False
 
 
 def _reject_parent_control_message(
@@ -167,12 +188,14 @@ def run_subprocess_dora_node(config_path: str | None) -> int:
     ctx = mp.get_context("spawn")
     stop_event = ctx.Event()
     locomotion_gate = ctx.Lock()
-    command_queue = ctx.Queue(maxsize=8)
+    command_queue = ctx.Queue(maxsize=32)
     # Locomotion has an independent latest-only channel so arm traffic cannot
     # displace a newer chassis stop command.
     locomotion_queue = ctx.Queue(maxsize=1)
     robot_output_queue = ctx.Queue(maxsize=4)
-    camera_output_queue = ctx.Queue(maxsize=max(8, len(config.cameras or []) * 4))
+    camera_output_queue = (
+        ctx.Queue(maxsize=max(8, len(config.cameras) * 4)) if config.cameras else None
+    )
 
     processes: dict[str, Any] = {
         "robot": ctx.Process(
@@ -188,7 +211,7 @@ def run_subprocess_dora_node(config_path: str | None) -> int:
             name="ZerithH1ProRobotWorker",
         )
     }
-    if config.cameras:
+    if config.cameras and camera_output_queue is not None:
         processes["camera"] = ctx.Process(
             target=camera_worker_main,
             args=(config_path, camera_output_queue, stop_event),
@@ -196,6 +219,7 @@ def run_subprocess_dora_node(config_path: str | None) -> int:
         )
 
     latest_joint_state_arrow = None
+    has_fresh_joint_state = False
     latest_images: dict[str, Any] = {}
     reported_exits: set[str] = set()
     camera_available = "camera" in processes
@@ -213,13 +237,10 @@ def run_subprocess_dora_node(config_path: str | None) -> int:
             )
             if state_payload is not None:
                 latest_joint_state_arrow = state_payload_to_arrow(state_payload)
+                has_fresh_joint_state = True
 
-            _, saw_camera_error = _drain_output_queue(
-                camera_output_queue,
-                latest_images=latest_images,
-            )
             exited_workers = _check_worker_exit(processes, reported_exits)
-            if camera_available and (saw_camera_error or "camera" in exited_workers):
+            if camera_available and "camera" in exited_workers:
                 discarded = _discard_stale_camera_images(latest_images)
                 camera_available = False
                 logger.warning(
@@ -239,10 +260,27 @@ def run_subprocess_dora_node(config_path: str | None) -> int:
                         logger.info("收到 done，退出 H1 聚合节点。")
                         break
                     if input_id == "tick":
-                        if latest_joint_state_arrow is not None:
-                            node.send_output("joint_state", latest_joint_state_arrow)
-                        for output_id, payload in latest_images.items():
-                            node.send_output(output_id, payload)
+                        # Only drain large camera payloads on tick so incoming control
+                        # commands never pay multi-MB queue unpickling latency.
+                        if camera_available and camera_output_queue is not None:
+                            _, saw_camera_error = _drain_output_queue(
+                                camera_output_queue,
+                                latest_images=latest_images,
+                            )
+                            if saw_camera_error:
+                                discarded = _discard_stale_camera_images(latest_images)
+                                camera_available = False
+                                logger.warning(
+                                    "camera worker 不可用；停止图像输出并丢弃 %d 帧缓存，"
+                                    "机器人控制和关节反馈继续运行。",
+                                    discarded,
+                                )
+                        has_fresh_joint_state = _send_tick_outputs(
+                            node,
+                            latest_joint_state_arrow=latest_joint_state_arrow,
+                            has_fresh_joint_state=has_fresh_joint_state,
+                            latest_images=latest_images,
+                        )
                         continue
                     if input_id == "command":
                         if config.is_follower:

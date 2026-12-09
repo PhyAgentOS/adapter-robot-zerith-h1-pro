@@ -16,7 +16,15 @@ class CommandMessageValidationError(ValueError):
 
 
 def put_latest(target_queue: Any, item: Any) -> None:
-    """Put a latest-value item into a bounded multiprocessing queue."""
+    """Put a latest-value item into a bounded multiprocessing queue or Pipe connection."""
+    send = getattr(target_queue, "send", None)
+    if callable(send):
+        try:
+            send(item)
+        except (BrokenPipeError, EOFError, OSError):
+            logger.debug("IPC 管道已关闭，忽略消息: %s", item[0] if item else "unknown")
+        return
+
     try:
         target_queue.put_nowait(item)
         return

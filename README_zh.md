@@ -79,6 +79,8 @@ uv run python -c "from zerith_h1_pro.driver import ZerithH1ProDriver"
 
 `vx/wz` 先按配置限速，再按差速模型换算轮速；混合命令超过轮速上限时按同一比例缩放左右轮以保持曲率。直接 wheel `JointCommand` 必须同时提供左右轮 velocity。两条入口共用 LOW_LEVEL wheel write、模式锁和 watchdog；非零命令必须以快于 `locomotion_command_timeout_seconds` 的频率持续刷新，显式零命令和 `disconnect()` 也会给双轮发送零速。
 
+如果轮速写入失败或未收到确认，即使正在关闭节点，驱动仍会尝试让双轮停车并报告原始故障。无法确认双轮已停时，驱动抛出 `ChassisStopUnconfirmedError`，此时应执行现场物理急停流程。
+
 ```yaml
 wheel_radius_m: 0.0835
 wheel_track_width_m: 0.379
@@ -90,7 +92,7 @@ locomotion_command_timeout_seconds: 0.25
 
 `locomotion_max_wheel_speed_radps` 是 locomotion 与直接 wheel 指令共用的实际限值，接受有限正数；`5.0` 只是默认值，不再作为固定封顶。底盘速度配置仍须满足轮径、轮距与轮速约束。提高软件限值不代表厂商额定能力。
 
-轮径和轮距来自交付模型，真机启用前必须校验有效滚动半径、转向方向和打滑影响。vendored SDK 只把 wheel 字段称为 `Speed`，没有明确写出单位，也未声明示例使用的 `±1` 是硬件上限；当前按 wheel rad/s 换算，并把 `1.0` 作为项目保守安全上限，必须通过架空轮的 `Speed_Actual` 与位置导数实测确认。Dora 中应将 `LocomotionCommand` source 直接连接到 Zerith 节点的 `locomotion_command`；底盘命令使用独立 latest-only IPC queue，并优先于每轮最多一条关节命令处理。IPC 接收时间计入 watchdog freshness，过期非零命令不会重新启动底盘。
+轮径和轮距来自交付模型，真机启用前必须校验有效滚动半径、转向方向和打滑影响。vendored SDK 只把 wheel 字段称为 `Speed`，没有明确写出单位，也未声明示例使用的 `±1` 是硬件上限；当前按 wheel rad/s 换算，并把 `1.0` 作为项目保守安全上限，必须通过架空轮的 `Speed_Actual` 与位置导数实测确认。Dora 中应将 `LocomotionCommand` source 直接连接到 Zerith 节点的 `locomotion_command`；每轮控制开始时，工作进程先检查只保留最新底盘命令的独立队列。随后用最多一个控制周期读取关节命令，等待已开始的调用返回，再下发各关节最新的位置目标。位置保活不会重发轮速。IPC 接收时间计入 watchdog freshness，过期非零命令不会重新启动底盘。
 
 ## 软件验证
 
