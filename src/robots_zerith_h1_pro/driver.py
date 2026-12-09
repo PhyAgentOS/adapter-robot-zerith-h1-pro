@@ -212,6 +212,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
         image_fps: int = 30,
         joint_fps: int = 100,
         use_dedicated_gripper_api: bool = False,
+        stop_event: Any | None = None,
     ) -> None:
         self.sdk_root = sdk_root
         self.robot_ip = robot_ip
@@ -220,6 +221,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
         self.control_mode = sdk.normalize_mode_name(control_mode)
         self.switch_mode_on_connect = switch_mode_on_connect
         self.use_dedicated_gripper_api = bool(use_dedicated_gripper_api)
+        self._stop_event = stop_event
         self.camera_grpc_target = camera_grpc_target
         self.cameras = cameras
         self.image_fps = image_fps
@@ -736,13 +738,16 @@ class ZerithH1ProDriver(BaseRobotDriver):
         speed: float,
         *,
         operation: str,
-    ) -> bool:
+        abort_on_shutdown: bool = False,
+    ) -> bool | None:
         """The only native chassis-write primitive; actual mode is checked per call."""
         robot = self._robot
         if robot is None:
             raise RuntimeError("Robot is not connected. Call connect() first.")
         with self._sdk_guard():
             self._require_low_level_for_chassis_write_locked(operation)
+            if abort_on_shutdown and self._is_shutdown_requested():
+                return None
             if speed != 0.0:
                 # Once a non-zero native call is attempted, physical motion must be
                 # considered possible until a complete two-wheel zero is confirmed.
@@ -785,27 +790,62 @@ class ZerithH1ProDriver(BaseRobotDriver):
             return False
         return True
 
-    def _write_wheel_speeds_locked(self, left: float, right: float) -> None:
-        """Write both wheels while control-mode and locomotion locks are held."""
+    def _write_wheel_speeds_locked(self, left: float, right: float) -> bool:
+        """Write both wheels while control-mode and locomotion locks are held.
+
+        Returns False when a non-zero motion write is aborted on shutdown before
+        completing (with any partially started wheel write immediately stopped).
+        """
         complete_stop_requested = left == 0.0 and right == 0.0
         if self._robot is None:
             if complete_stop_requested:
                 self._raise_stop_unconfirmed_locked("chassis stop while disconnected")
             raise RuntimeError("Robot is not connected. Call connect() first.")
 
+        if not complete_stop_requested and self._is_shutdown_requested():
+            logger.info("节点已进入停机流程，放弃未开始的非零轮速写入。")
+            return False
+
         failures: list[str] = []
+        wrote_any_nonzero = False
         with self._sdk_guard():
             for name, speed in (
                 ("wheel_left", float(left)),
                 ("wheel_right", float(right)),
             ):
+                if not complete_stop_requested and self._is_shutdown_requested():
+                    if wrote_any_nonzero:
+                        stop_confirmed = self._best_effort_zero_wheels_locked()
+                        if stop_confirmed:
+                            self._record_wheels_stopped_locked()
+                        else:
+                            self._raise_stop_unconfirmed_locked(
+                                "shutdown abort chassis stop"
+                            )
+                    logger.info("节点已进入停机流程，放弃未完成的非零轮速写入。")
+                    return False
                 try:
-                    if not self._set_chassis_low_confirmed_locked(
+                    written = self._set_chassis_low_confirmed_locked(
                         name,
                         speed,
                         operation=f"wheel write for {name}",
-                    ):
+                        abort_on_shutdown=not complete_stop_requested,
+                    )
+                    if written is None:
+                        if wrote_any_nonzero:
+                            stop_confirmed = self._best_effort_zero_wheels_locked()
+                            if stop_confirmed:
+                                self._record_wheels_stopped_locked()
+                            else:
+                                self._raise_stop_unconfirmed_locked(
+                                    "shutdown abort chassis stop"
+                                )
+                        logger.info("节点已进入停机流程，放弃未开始的非零轮速写入。")
+                        return False
+                    if not written:
                         failures.append(f"{name}: SDK returned false")
+                    elif speed != 0.0:
+                        wrote_any_nonzero = True
                 except ChassisModeUnavailableError as exc:
                     if complete_stop_requested:
                         self._raise_stop_unconfirmed_locked(
@@ -830,6 +870,7 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 "setChassis_low failed; wheels were commanded to stop: "
                 + "; ".join(failures)
             )
+        return True
 
     def set_locomotion_command(
         self,
@@ -900,7 +941,12 @@ class ZerithH1ProDriver(BaseRobotDriver):
                     logger.warning("丢弃已过期的 locomotion_command，并保持底盘停止。")
                     return
 
-                self._write_wheel_speeds_locked(left, right)
+                if self._is_shutdown_requested() and (left != 0.0 or right != 0.0):
+                    logger.info("节点已进入停机流程，放弃未开始的非零 locomotion 写入。")
+                    return
+
+                if not self._write_wheel_speeds_locked(left, right):
+                    return
                 if left == 0.0 and right == 0.0:
                     self._record_wheels_stopped_locked()
                 else:
@@ -1408,6 +1454,15 @@ class ZerithH1ProDriver(BaseRobotDriver):
                     flags[name] = error_flag
         return flags
 
+    def _is_shutdown_requested(self) -> bool:
+        """Return True once external shutdown is signaled outside lifecycle cleanup."""
+        stop_event = getattr(self, "_stop_event", None)
+        return bool(
+            stop_event is not None
+            and stop_event.is_set()
+            and not getattr(self, "_lifecycle_command_active", False)
+        )
+
     def set_command(self, command: JointCommand) -> None:
         with self._control_mode_lock:
             if self._disconnecting and not self._lifecycle_command_active:
@@ -1435,9 +1490,12 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 with self._locomotion_lock:
                     if self._locomotion_active or self._chassis_stop_unconfirmed:
                         self._stop_wheels_locked()
-                if set(command.name) <= WHEEL_ACTUATORS:
+                if set(command.name) <= WHEEL_ACTUATORS or self._is_shutdown_requested():
                     return
                 command = joint_command_without_wheels(command)
+            elif not named_wheels and self._is_shutdown_requested():
+                logger.info("节点已进入停机流程，放弃未开始的普通关节写入。")
+                return
 
             requested_wheels = (
                 WHEEL_ACTUATORS & set(command.name) if command.velocity else set()
@@ -1538,8 +1596,14 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         raise WheelCommandValidationError(
                             "wheel JointCommand velocities must be finite"
                         )
+                    if self._is_shutdown_requested() and (left != 0.0 or right != 0.0):
+                        logger.info(
+                            "节点已进入停机流程，放弃未开始的非零轮速与联合运动写入。"
+                        )
+                        return
                     now = time.monotonic()
-                    self._write_wheel_speeds_locked(left, right)
+                    if not self._write_wheel_speeds_locked(left, right):
+                        return
                     if left == 0.0 and right == 0.0:
                         self._record_wheels_stopped_locked()
                     else:
@@ -1548,12 +1612,19 @@ class ZerithH1ProDriver(BaseRobotDriver):
                         self._locomotion_timeout_latched = False
                         self._chassis_stop_unconfirmed = False
 
+            if self._is_shutdown_requested():
+                logger.info("节点已进入停机流程，放弃未开始的执行器运动写入。")
+                return
+
             failed: list[str] = []
             use_dedicated_gripper_api = bool(
                 getattr(self, "use_dedicated_gripper_api", False)
             )
             with self._sdk_guard():
                 for name in safe_command.name:
+                    if self._is_shutdown_requested():
+                        logger.info("节点已进入停机流程，中止剩余执行器运动写入。")
+                        break
                     if name in WHEEL_ACTUATORS:
                         continue
                     enum_value = self._enum_map.get(name)

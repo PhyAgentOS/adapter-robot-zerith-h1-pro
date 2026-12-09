@@ -348,6 +348,8 @@ def process_command_queue(
                     payload,
                     validation_error_type=validation_error_type,
                 )
+            if stop_event is not None and stop_event.is_set():
+                return False
             if applied:
                 command_buffer.record_direct_write(payload, float(clock()))
             continue
@@ -387,6 +389,8 @@ def process_command_queue(
                 merged_payload,
                 validation_error_type=validation_error_type,
             )
+        if stop_event is not None and stop_event.is_set():
+            return False
         if applied:
             command_buffer.mark_sent(dispatched_names, flush_now)
         else:
@@ -457,6 +461,7 @@ def robot_worker_main(
             cameras=None,
             image_fps=config.image_fps,
             joint_fps=config.joint_fps,
+            stop_event=stop_event,
         )
         driver.connect()
 

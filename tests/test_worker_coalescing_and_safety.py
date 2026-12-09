@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from forge_msgs import JointCommand
+from forge_msgs import JointCommand, LocomotionCommand
+from forge_robot import LocomotionSpec
 
 from zerith_h1_pro.driver import (
     ActuatorWriteError,
@@ -115,6 +116,7 @@ def _safety_driver(
     *,
     is_follower: bool = True,
     mode: str = "low_level",
+    stop_event: threading.Event | None = None,
 ) -> ZerithH1ProDriver:
     driver = object.__new__(ZerithH1ProDriver)
     driver._robot = robot
@@ -137,11 +139,19 @@ def _safety_driver(
     driver._sdk_lock = threading.RLock()
     driver._disconnecting = False
     driver._lifecycle_command_active = False
+    driver._stop_event = stop_event
     driver._non_action_mode_warned = False
     driver._last_error_flags = {}
     driver.is_follower = is_follower
+    driver.wheel_radius_m = 0.08
+    driver.wheel_track_width_m = 0.40
     driver.locomotion_max_wheel_speed_radps = 5.0
     driver.locomotion_command_timeout_seconds = 0.25
+    driver._locomotion_spec = LocomotionSpec(
+        max_vx=0.4,
+        max_wz=1.0,
+        allow_lateral=False,
+    )
     driver._locomotion_active = False
     driver._locomotion_timeout_latched = False
     driver._last_locomotion_command_at = None
@@ -1188,3 +1198,134 @@ def test_parent_shutdown_prevents_subsequent_queued_nonzero_wheel_and_arm_writes
     # After stop_event2 is set, zero writes of any kind occurred.
     stop_idx2 = events2.index(("stop_event_set", True))
     assert events2[stop_idx2 + 1 :] == []
+
+
+def test_shutdown_timeout_during_sdk_connect_check_aborts_motion_writes_but_keeps_stops() -> None:
+    # 1. Exact timeout sequence: worker acquires locomotion_gate, passes the
+    # pre-dispatch stop_event check, and stalls inside isRobotConnected() past
+    # coordinate_parent_shutdown(gate_timeout=0.05). Parent times out and sets
+    # stop_event; once isRobotConnected() returns, neither wheel nor arm writes
+    # may execute for the in-flight command or any queued follow-up command.
+    stop_event = threading.Event()
+    gate = threading.Lock()
+    loco_q: queue.Queue = queue.Queue(maxsize=1)
+    cmd_q: queue.Queue = queue.Queue(maxsize=32)
+    in_connect_check = threading.Event()
+    release_connect_check = threading.Event()
+    parent_timed_out: list[bool] = []
+
+    class _BlockingConnectRobot(_SafetyRobot):
+        def isRobotConnected(self) -> bool:
+            in_connect_check.set()
+            assert release_connect_check.wait(timeout=2.0)
+            return True
+
+    robot = _BlockingConnectRobot()
+    driver = _safety_driver(robot, stop_event=stop_event)
+    buf = ActuatorCommandBuffer()
+    now = 20.0
+    cmd_q.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right", "right_arm_1"],
+                [0.0, 0.0, 0.25],
+                received_at=now,
+                velocity=[0.4, 0.4, 0.0],
+            ),
+        )
+    )
+    cmd_q.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=now,
+                velocity=[0.5, 0.5],
+            ),
+        )
+    )
+
+    def _run_parent_timeout_shutdown() -> None:
+        assert in_connect_check.wait(timeout=2.0)
+        acquired = coordinate_parent_shutdown(
+            is_follower=True,
+            locomotion_queue=loco_q,
+            locomotion_gate=gate,
+            stop_event=stop_event,
+            gate_timeout=0.05,
+        )
+        parent_timed_out.append(not acquired)
+        release_connect_check.set()
+
+    parent_thread = threading.Thread(target=_run_parent_timeout_shutdown)
+    worker_thread = threading.Thread(
+        target=process_command_queue,
+        args=(driver, cmd_q, buf),
+        kwargs={
+            "locomotion_owner_until": -math.inf,
+            "command_timeout": 0.25,
+            "validation_error_type": JointCommandValidationError,
+            "clock": lambda: now,
+            "stop_event": stop_event,
+            "locomotion_gate": gate,
+        },
+    )
+    parent_thread.start()
+    worker_thread.start()
+    parent_thread.join(timeout=2.0)
+    worker_thread.join(timeout=2.0)
+
+    assert parent_timed_out == [True]
+    assert stop_event.is_set() is True
+    assert robot.chassis_calls == []
+    assert robot.motor_writes == []
+    assert driver._locomotion_active is False
+
+    # 2. With stop_event already set: explicit zero-speed wheel stop still
+    # executes while arm motion in the same command is dropped; lifecycle
+    # cleanup moves (_lifecycle_command_active=True) are still allowed.
+    driver._locomotion_active = True
+    driver.set_command(
+        JointCommand(
+            name=["wheel_left", "wheel_right", "right_arm_1"],
+            position=[0.0, 0.0, 0.25],
+            velocity=[0.0, 0.0, 0.0],
+        )
+    )
+    assert robot.chassis_calls == [(10, 0.0), (11, 0.0)]
+    assert robot.motor_writes == []
+    assert driver._locomotion_active is False
+
+    driver._lifecycle_command_active = True
+    try:
+        driver.set_command(JointCommand(name=["right_arm_1"], position=[0.1]))
+    finally:
+        driver._lifecycle_command_active = False
+    assert robot.motor_writes == [(2, pytest.approx(0.1))]
+
+    # 3. Locomotion path parity: if stop_event fires during a blocking
+    # get_current_control_mode() check, nonzero set_locomotion_command is
+    # dropped while explicit zero-speed stop still writes both wheels.
+    stop_event3 = threading.Event()
+    robot3 = _SafetyRobot()
+    driver3 = _safety_driver(robot3, stop_event=stop_event3)
+    mode_calls = [0]
+
+    def _mode_triggering_shutdown() -> str:
+        mode_calls[0] += 1
+        if mode_calls[0] == 2:
+            # Fires inside _set_chassis_low_confirmed_locked before wheel_left write.
+            stop_event3.set()
+        return "low_level"
+
+    driver3.get_current_control_mode = _mode_triggering_shutdown  # type: ignore[method-assign]
+    driver3.set_locomotion_command(LocomotionCommand(vx=0.2, vy=0.0, wz=0.0))
+    assert stop_event3.is_set() is True
+    assert robot3.chassis_calls == []
+    assert driver3._locomotion_active is False
+
+    driver3.set_locomotion_command(LocomotionCommand(vx=0.0, vy=0.0, wz=0.0))
+    assert robot3.chassis_calls == [(10, 0.0), (11, 0.0)]
+    assert driver3._locomotion_active is False
