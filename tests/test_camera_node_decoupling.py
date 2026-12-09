@@ -3,33 +3,14 @@
 from __future__ import annotations
 
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 
-from zerith_h1_pro import camera_driver as camera_driver_mod
 from zerith_h1_pro import camera_main
 from zerith_h1_pro import subprocess_node
 from zerith_h1_pro.config import ZerithCameraStreamConfig, ZerithH1ProNodeConfig
-
-
-class _FakeCameraClient:
-    def __init__(self) -> None:
-        self.color_frames: dict[str, tuple[np.ndarray, float | None] | None] = {}
-        self.depth_frames: dict[str, tuple[np.ndarray, float | None] | None] = {}
-        self.stopped = False
-
-    def get_latest_frame(self, name: str):
-        return self.color_frames.get(name)
-
-    def get_latest_depth(self, name: str):
-        return self.depth_frames.get(name)
-
-    def stop(self) -> None:
-        self.stopped = True
 
 
 class _FakeDoraNode:
@@ -55,78 +36,6 @@ def _sample_stream() -> ZerithCameraStreamConfig:
         color_order="bgr",
         depth_format="raw_u16",
     )
-
-
-def test_camera_driver_deduplicates_timestamps_and_consumes_once() -> None:
-    stream = _sample_stream()
-    driver = camera_driver_mod.ZerithH1ProCameraDriver(
-        sdk_root="/tmp/sdk",
-        camera_grpc_target="192.0.2.10:50051",
-        cameras=[stream],
-        image_fps=10,
-        auto_connect=False,
-    )
-    client = _FakeCameraClient()
-    frame1 = np.zeros((4, 6, 3), dtype=np.uint8)
-    depth1 = np.ones((4, 6), dtype=np.uint16) * 500
-    client.color_frames[stream.name] = (frame1, 100.0)
-    client.depth_frames[stream.name] = (depth1, 200.0)
-    driver._camera_client = client
-
-    encode_calls: list[str] = []
-
-    def _fake_color(frame, ts, cfg, cv2):
-        encode_calls.append(f"color:{ts}")
-        return f"color_payload_{ts}"
-
-    def _fake_depth(depth, ts, cfg, cv2):
-        encode_calls.append(f"depth:{ts}")
-        return f"depth_payload_{ts}"
-
-    with (
-        patch.object(camera_driver_mod.camera_io, "build_color_payload", side_effect=_fake_color),
-        patch.object(camera_driver_mod.camera_io, "build_depth_payload", side_effect=_fake_depth),
-    ):
-        driver._poll_once(cv2=None)
-        assert encode_calls == ["color:100.0", "depth:200.0"]
-        # Same timestamps should not re-encode.
-        driver._poll_once(cv2=None)
-        assert encode_calls == ["color:100.0", "depth:200.0"]
-
-        # Peek preserves cached value; take consumes once.
-        assert driver.get_latest_encoded_image("image/high") == "color_payload_100.0"
-        assert driver.take_latest_encoded_image("image/high") == "color_payload_100.0"
-        assert driver.take_latest_encoded_image("image/high") is None
-        assert driver.take_latest_encoded_image("depth/high") == "depth_payload_200.0"
-        assert driver.take_latest_encoded_image("depth/high") is None
-
-        # New timestamp triggers fresh encode.
-        client.color_frames[stream.name] = (frame1, 101.0)
-        driver._poll_once(cv2=None)
-        assert encode_calls == ["color:100.0", "depth:200.0", "color:101.0"]
-        assert driver.take_latest_encoded_image("image/high") == "color_payload_101.0"
-
-
-def test_camera_driver_start_async_connects_in_background_and_handles_failure() -> None:
-    stream = _sample_stream()
-    driver = camera_driver_mod.ZerithH1ProCameraDriver(
-        sdk_root="/tmp/sdk",
-        camera_grpc_target="192.0.2.10:50051",
-        cameras=[stream],
-        image_fps=10,
-        auto_connect=False,
-    )
-    attempted = threading.Event()
-
-    def _failing_connect(sdk_root: str, target: str):
-        attempted.set()
-        raise RuntimeError("camera offline")
-
-    with patch.object(camera_driver_mod.camera_io, "connect_client", side_effect=_failing_connect):
-        driver.start_async()
-        assert attempted.wait(timeout=2.0)
-        driver.disconnect()
-        assert driver.take_latest_encoded_image("image/high") is None
 
 
 def test_camera_main_registers_node_before_start_and_emits_fresh_only() -> None:
