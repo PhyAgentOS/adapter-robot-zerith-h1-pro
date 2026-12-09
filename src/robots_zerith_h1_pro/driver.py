@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import replace
 import logging
 import math
 import sys
@@ -15,9 +14,7 @@ from forge_msgs import JointCommand, JointState, LocomotionCommand
 from forge_robot import (
     BaseRobotDriver,
     LocomotionSpec,
-    clip_and_validate_command,
     clip_and_validate_locomotion_command,
-    specs_by_name,
 )
 
 from . import sdk
@@ -41,7 +38,6 @@ from .actuators import (
 )
 from .config import (
     ZERITH_H1_PRO_ACTUATOR_ORDER,
-    ZERITH_H1_PRO_ACTUATOR_SPECS,
     ZERITH_H1_PRO_DEFAULT_POSITIONS,
     ZERITH_H1_PRO_LOCOMOTION_COMMAND_TIMEOUT_SECONDS,
     ZERITH_H1_PRO_MAX_VX_MPS,

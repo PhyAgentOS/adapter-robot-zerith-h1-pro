@@ -23,6 +23,7 @@ from zerith_h1_pro.driver import (
 from zerith_h1_pro.subprocess_node import (
     _drain_output_queue,
     _send_tick_outputs,
+    coordinate_parent_shutdown,
 )
 from zerith_h1_pro.workers import (
     ActuatorCommandBuffer,
@@ -1015,3 +1016,175 @@ def test_invalid_arm_message_does_not_discard_other_controllers_in_same_cycle() 
     assert robot.motor_writes == [(2, pytest.approx(0.2))]
     assert list(buf.shadow) == ["right_arm_1"]
     assert buf.shadow["right_arm_1"] == {"position": 0.2}
+
+
+def test_parent_shutdown_prevents_subsequent_queued_nonzero_wheel_and_arm_writes() -> None:
+    # 1. Deterministic handoff: parent calls coordinate_parent_shutdown right after
+    # the first wheel zero-stop completes; queued 0.4 rad/s wheel and arm commands
+    # must NOT execute after stop_event is set.
+    events: list[tuple[object, ...]] = []
+    stop_event = threading.Event()
+    raw_gate = threading.Lock()
+    locomotion_queue: queue.Queue = queue.Queue(maxsize=1)
+    command_queue: queue.Queue = queue.Queue(maxsize=32)
+    shutdown_triggered = [False]
+
+    class _RecordingGate:
+        def __enter__(self) -> None:
+            raw_gate.acquire()
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            raw_gate.release()
+            if not shutdown_triggered[0]:
+                shutdown_triggered[0] = True
+                ok = coordinate_parent_shutdown(
+                    is_follower=True,
+                    locomotion_queue=locomotion_queue,
+                    locomotion_gate=raw_gate,
+                    stop_event=stop_event,
+                )
+                assert ok is True
+                events.append(("stop_event_set", stop_event.is_set()))
+
+    class _TracingRobot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            events.append(("chassis", motor_id, float(control.Speed)))
+            return super().setChassis_low(motor_id, control)
+
+        def setMotorControl_low(self, motor_id: int, control: _MotorControl) -> bool:
+            events.append(("motor", motor_id, float(control.Position)))
+            return super().setMotorControl_low(motor_id, control)
+
+    robot = _TracingRobot()
+    driver = _safety_driver(robot)
+    buf = ActuatorCommandBuffer()
+    now = 10.0
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=now,
+                velocity=[0.0, 0.0],
+            ),
+        )
+    )
+    command_queue.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=now,
+                velocity=[0.4, 0.4],
+            ),
+        )
+    )
+    command_queue.put_nowait(
+        ("command", _command_payload(["right_arm_1"], [0.25], received_at=now))
+    )
+
+    assert not process_command_queue(
+        driver,
+        command_queue,
+        buf,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        validation_error_type=JointCommandValidationError,
+        clock=lambda: now,
+        stop_event=stop_event,
+        locomotion_gate=_RecordingGate(),
+    )
+
+    stop_idx = events.index(("stop_event_set", True))
+    assert events[:stop_idx] == [("chassis", 10, 0.0), ("chassis", 11, 0.0)]
+    assert events[stop_idx + 1 :] == []
+    assert driver._locomotion_active is False
+
+    # 2. Concurrent two-thread mutex check: parent shutdown waits for an in-flight
+    # wheel write holding locomotion_gate, sets stop_event, and blocks queued 0.4 rad/s.
+    stop_event2 = threading.Event()
+    gate2 = threading.Lock()
+    loco_q2: queue.Queue = queue.Queue(maxsize=1)
+    cmd_q2: queue.Queue = queue.Queue(maxsize=32)
+    in_flight = threading.Event()
+    release_first_write = threading.Event()
+    parent_finished = threading.Event()
+    events2: list[tuple[object, ...]] = []
+    first_write_seen = [False]
+
+    class _InFlightRobot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            events2.append(("chassis", motor_id, float(control.Speed)))
+            if not first_write_seen[0] and motor_id == 10:
+                first_write_seen[0] = True
+                in_flight.set()
+                assert release_first_write.wait(timeout=2.0)
+            return super().setChassis_low(motor_id, control)
+
+    robot2 = _InFlightRobot()
+    driver2 = _safety_driver(robot2)
+    buf2 = ActuatorCommandBuffer()
+    cmd_q2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=now,
+                velocity=[0.0, 0.0],
+            ),
+        )
+    )
+    cmd_q2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=now,
+                velocity=[0.4, 0.4],
+            ),
+        )
+    )
+
+    def _run_parent_shutdown() -> None:
+        assert in_flight.wait(timeout=2.0)
+        ok = coordinate_parent_shutdown(
+            is_follower=True,
+            locomotion_queue=loco_q2,
+            locomotion_gate=gate2,
+            stop_event=stop_event2,
+            gate_timeout=2.0,
+        )
+        assert ok is True
+        events2.append(("stop_event_set", stop_event2.is_set()))
+        parent_finished.set()
+
+    parent_thread = threading.Thread(target=_run_parent_shutdown)
+    worker_thread = threading.Thread(
+        target=process_command_queue,
+        args=(driver2, cmd_q2, buf2),
+        kwargs={
+            "locomotion_owner_until": -math.inf,
+            "command_timeout": 0.25,
+            "validation_error_type": JointCommandValidationError,
+            "clock": lambda: now,
+            "stop_event": stop_event2,
+            "locomotion_gate": gate2,
+        },
+    )
+    parent_thread.start()
+    worker_thread.start()
+    assert in_flight.wait(timeout=2.0)
+    # Parent is blocked on locomotion_gate while the first write is in flight.
+    assert not stop_event2.is_set()
+    release_first_write.set()
+    parent_thread.join(timeout=2.0)
+    worker_thread.join(timeout=2.0)
+    assert parent_finished.is_set()
+    assert stop_event2.is_set()
+    # After stop_event2 is set, zero writes of any kind occurred.
+    stop_idx2 = events2.index(("stop_event_set", True))
+    assert events2[stop_idx2 + 1 :] == []

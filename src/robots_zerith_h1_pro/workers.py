@@ -8,6 +8,7 @@ import queue
 import time
 import traceback
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from typing import Any
 
 from .actuators import WHEEL_ACTUATORS, validate_joint_command
@@ -107,6 +108,8 @@ class ActuatorCommandBuffer:
                     f"wheel actuator {name!r} must bypass ActuatorCommandBuffer"
                 )
             entry = {field: values[index] for field, values in field_values.items()}
+            if "position" not in entry:
+                continue
             self.shadow[name] = entry
             touched.add(name)
         return touched
@@ -118,6 +121,8 @@ class ActuatorCommandBuffer:
             if name in WHEEL_ACTUATORS:
                 continue
             entry = {field: values[index] for field, values in field_values.items()}
+            if "position" not in entry:
+                continue
             self.shadow[name] = dict(entry)
             self._last_sent[name] = entry
             self._last_sent_at[name] = now
@@ -279,6 +284,8 @@ def process_command_queue(
     validation_error_type: type[Exception],
     apply_commands: bool = True,
     clock: Callable[[], float] = time.monotonic,
+    stop_event: Any | None = None,
+    locomotion_gate: Any | None = None,
 ) -> bool:
     """Drain ``command_queue`` once and dispatch wheel + buffered position commands.
 
@@ -288,10 +295,16 @@ def process_command_queue(
     combined-command validation match direct driver calls. Pure non-wheel
     commands are validated per incoming message before coalescing in
     ``command_buffer`` so one invalid controller frame never discards valid
-    updates from another controller in the same cycle.
+    updates from another controller in the same cycle. Every command dispatch is
+    serialized with ``locomotion_gate`` and rechecks ``stop_event`` inside the
+    lock so parent shutdown never races with queued motion writes.
     """
+    gate = locomotion_gate if locomotion_gate is not None else nullcontext()
     stop_requested = False
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+
         try:
             item = command_queue.get_nowait()
         except queue.Empty:
@@ -327,11 +340,15 @@ def process_command_queue(
             continue
 
         if WHEEL_ACTUATORS & set(names):
-            if dispatch_joint_payload(
-                driver,
-                payload,
-                validation_error_type=validation_error_type,
-            ):
+            with gate:
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                applied = dispatch_joint_payload(
+                    driver,
+                    payload,
+                    validation_error_type=validation_error_type,
+                )
+            if applied:
                 command_buffer.record_direct_write(payload, float(clock()))
             continue
 
@@ -350,7 +367,11 @@ def process_command_queue(
 
         command_buffer.merge_payload(payload)
 
-    if stop_requested or not apply_commands:
+    if (
+        stop_requested
+        or not apply_commands
+        or (stop_event is not None and stop_event.is_set())
+    ):
         return stop_requested
 
     flush_now = float(clock())
@@ -358,11 +379,15 @@ def process_command_queue(
     merged_payload = command_buffer.build_command_payload(due_names)
     if merged_payload is not None:
         dispatched_names = list(merged_payload["name"])
-        if dispatch_joint_payload(
-            driver,
-            merged_payload,
-            validation_error_type=validation_error_type,
-        ):
+        with gate:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            applied = dispatch_joint_payload(
+                driver,
+                merged_payload,
+                validation_error_type=validation_error_type,
+            )
+        if applied:
             command_buffer.mark_sent(dispatched_names, flush_now)
         else:
             command_buffer.discard_rejected(dispatched_names)
@@ -478,6 +503,8 @@ def robot_worker_main(
                 command_timeout=config.locomotion_command_timeout_seconds,
                 validation_error_type=JointCommandValidationError,
                 apply_commands=config.is_follower,
+                stop_event=stop_event,
+                locomotion_gate=locomotion_gate,
             )
             if stop_requested:
                 stop_event.set()
