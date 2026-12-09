@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from forge_msgs import JointCommand, JointState, LocomotionCommand
+import math
+from dataclasses import replace
 
-from .config import ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS
+from forge_msgs import JointCommand, JointState, LocomotionCommand
+from forge_robot import clip_and_validate_command, specs_by_name
+
+from .config import (
+    ZERITH_H1_PRO_ACTUATOR_SPECS,
+    ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
+)
 
 # actuator_name -> vendor SDK enum member name
 ACTUATOR_ENUM_NAME_MAP: dict[str, str] = {
@@ -170,3 +177,69 @@ def locomotion_to_wheel_speeds(
         left *= scale
         right *= scale
     return left, right
+
+
+def validate_joint_command(
+    command: JointCommand,
+    *,
+    max_wheel_speed_radps: float = ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
+) -> JointCommand:
+    """Validate finiteness, actuator names, limits, and zero-stiffness safety."""
+    non_finite_fields = [
+        field_name
+        for field_name in ("position", "velocity", "effort", "kp", "kd")
+        if any(
+            not math.isfinite(float(value))
+            for value in getattr(command, field_name)
+        )
+    ]
+    if non_finite_fields:
+        raise ValueError(
+            "JointCommand fields must contain only finite values: "
+            + ", ".join(non_finite_fields)
+        )
+
+    actuator_specs = specs_by_name(ZERITH_H1_PRO_ACTUATOR_SPECS)
+    requested_wheels = (
+        WHEEL_ACTUATORS & set(command.name) if command.velocity else set()
+    )
+    for name in requested_wheels:
+        actuator_specs[name] = replace(
+            actuator_specs[name],
+            max_velocity=max_wheel_speed_radps,
+        )
+    unknown_actuators = [
+        name for name in command.name if name not in actuator_specs
+    ]
+    if unknown_actuators:
+        raise ValueError(
+            "unknown JointCommand actuators: " + ", ".join(unknown_actuators)
+        )
+
+    try:
+        safe_command = clip_and_validate_command(command, actuator_specs)
+    except (KeyError, TypeError, ValueError) as exc:
+        prefix = (
+            "invalid wheel JointCommand"
+            if requested_wheels
+            else "invalid JointCommand"
+        )
+        raise ValueError(f"{prefix}: {exc}") from exc
+
+    kp_by_name = field_by_name(safe_command.name, safe_command.kp)
+    effort_by_name = field_by_name(safe_command.name, safe_command.effort)
+    zero_stiffness_arm_joints = [
+        name
+        for name, kp_val in kp_by_name.items()
+        if name not in WHEEL_ACTUATORS
+        and name not in GRIPPER_ACTUATORS
+        and float(kp_val) == 0.0
+        and float(effort_by_name.get(name, 0.0)) == 0.0
+    ]
+    if zero_stiffness_arm_joints:
+        raise ValueError(
+            "refusing kp=0.0 with effort=0.0 on load-bearing actuators "
+            "(use -1.0 or omit kp for firmware defaults): "
+            + ", ".join(zero_stiffness_arm_joints)
+        )
+    return safe_command

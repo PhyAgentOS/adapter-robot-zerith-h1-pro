@@ -160,10 +160,10 @@ def _run_cycle(
         driver,
         command_queue,
         buffer,
-        now=now,
         locomotion_owner_until=-math.inf,
         command_timeout=0.25,
         validation_error_type=JointCommandValidationError,
+        clock=lambda: now,
     )
 
 
@@ -876,3 +876,142 @@ def test_combined_nonzero_wheel_and_unsafe_arm_matches_direct_driver_stop() -> N
     assert worker_robot.chassis_calls == direct_robot.chassis_calls
     assert worker_robot.motor_writes == []
     assert worker_driver._locomotion_active is False
+
+
+def test_process_command_queue_reads_fresh_clock_per_wheel_command() -> None:
+    # 1. Forward case: a stop arriving DURING the first wheel write has received_at
+    # later than the cycle start; a fresh per-item clock must accept and execute it.
+    clock_now = [10.000]
+    q1: queue.Queue = queue.Queue()
+    enqueued_stop = [False]
+
+    class _CallbackRobot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            ok = super().setChassis_low(motor_id, control)
+            if not enqueued_stop[0] and motor_id == 11 and float(control.Speed) == 0.5:
+                enqueued_stop[0] = True
+                clock_now[0] = 10.005
+                q1.put_nowait(
+                    (
+                        "command",
+                        _command_payload(
+                            ["wheel_left", "wheel_right"],
+                            [0.0, 0.0],
+                            received_at=10.005,
+                            velocity=[0.0, 0.0],
+                        ),
+                    )
+                )
+            return ok
+
+    robot1 = _CallbackRobot()
+    driver1 = _safety_driver(robot1)
+    buf1 = ActuatorCommandBuffer()
+    q1.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=9.999,
+                velocity=[0.5, 0.5],
+            ),
+        )
+    )
+    assert not process_command_queue(
+        driver1,
+        q1,
+        buf1,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        validation_error_type=JointCommandValidationError,
+        clock=lambda: clock_now[0],
+    )
+    assert q1.empty()
+    assert robot1.chassis_calls == [(10, 0.5), (11, 0.5), (10, 0.0), (11, 0.0)]
+    assert driver1._locomotion_active is False
+
+    # 2. Reverse case: if the first write stalls 300 ms (> 250 ms command_timeout),
+    # a second queued nonzero wheel command becomes stale and must NOT execute;
+    # genuinely future timestamps are also still rejected.
+    clock_now2 = [10.000]
+    stalled_once = [False]
+
+    class _SlowWriteRobot(_SafetyRobot):
+        def setChassis_low(self, motor_id: int, control: _MotorControl) -> bool:
+            ok = super().setChassis_low(motor_id, control)
+            if not stalled_once[0] and motor_id == 11:
+                stalled_once[0] = True
+                clock_now2[0] += 0.300
+            return ok
+
+    robot2 = _SlowWriteRobot()
+    driver2 = _safety_driver(robot2)
+    q2: queue.Queue = queue.Queue()
+    buf2 = ActuatorCommandBuffer()
+    q2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=9.990,
+                velocity=[0.5, 0.5],
+            ),
+        )
+    )
+    q2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=9.990,  # 310 ms old once clock hits 10.300 -> stale
+                velocity=[0.6, 0.6],
+            ),
+        )
+    )
+    q2.put_nowait(
+        (
+            "command",
+            _command_payload(
+                ["wheel_left", "wheel_right"],
+                [0.0, 0.0],
+                received_at=10.500,  # future relative to 10.300 -> rejected
+                velocity=[0.7, 0.7],
+            ),
+        )
+    )
+    assert not process_command_queue(
+        driver2,
+        q2,
+        buf2,
+        locomotion_owner_until=-math.inf,
+        command_timeout=0.25,
+        validation_error_type=JointCommandValidationError,
+        clock=lambda: clock_now2[0],
+    )
+    assert robot2.chassis_calls == [(10, 0.5), (11, 0.5)]
+
+
+def test_invalid_arm_message_does_not_discard_other_controllers_in_same_cycle() -> None:
+    robot = _SafetyRobot()
+    driver = _safety_driver(robot)
+    q: queue.Queue = queue.Queue()
+    buf = ActuatorCommandBuffer()
+
+    # Controller A sends a valid update for right_arm_1; Controller B sends an
+    # invalid zero-stiffness command for right_arm_2 and an unknown actuator in the same cycle.
+    q.put_nowait(
+        ("command", _command_payload(["right_arm_1"], [0.2], received_at=1.0))
+    )
+    q.put_nowait(
+        ("command", _command_payload(["right_arm_2"], [0.3], received_at=1.0, kp=[0.0]))
+    )
+    q.put_nowait(
+        ("command", _command_payload(["unknown_actuator"], [0.1], received_at=1.0))
+    )
+    assert not _run_cycle(driver, q, buf, 1.0)
+    assert robot.motor_writes == [(2, pytest.approx(0.2))]
+    assert list(buf.shadow) == ["right_arm_1"]
+    assert buf.shadow["right_arm_1"] == {"position": 0.2}

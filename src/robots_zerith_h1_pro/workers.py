@@ -7,10 +7,10 @@ import math
 import queue
 import time
 import traceback
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
-from .actuators import WHEEL_ACTUATORS
+from .actuators import WHEEL_ACTUATORS, validate_joint_command
 from .config import load_config
 from .ipc import (
     CommandMessageValidationError,
@@ -274,19 +274,21 @@ def process_command_queue(
     command_queue: Any,
     command_buffer: ActuatorCommandBuffer,
     *,
-    now: float,
     locomotion_owner_until: float,
     command_timeout: float,
     validation_error_type: type[Exception],
     apply_commands: bool = True,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Drain ``command_queue`` once and dispatch wheel + buffered position commands.
 
     Any command naming a wheel actuator bypasses ``command_buffer`` and goes
-    straight to ``driver.set_command`` in arrival order so wheel stop semantics,
-    error stops, and combined-command validation match direct driver calls.
-    Pure non-wheel commands are coalesced in ``command_buffer`` and flushed once
-    at the end of the cycle. Returns whether a ``stop`` message was seen.
+    straight to ``driver.set_command`` in arrival order using a fresh monotonic
+    timestamp per dequeued item so wheel stop semantics, timeout checks, and
+    combined-command validation match direct driver calls. Pure non-wheel
+    commands are validated per incoming message before coalescing in
+    ``command_buffer`` so one invalid controller frame never discards valid
+    updates from another controller in the same cycle.
     """
     stop_requested = False
     while True:
@@ -307,10 +309,11 @@ def process_command_queue(
         if kind != "command" or not apply_commands:
             continue
 
+        item_now = float(clock())
         try:
             payload = arbitrate_joint_payload(
                 payload,
-                now=now,
+                now=item_now,
                 locomotion_owner_until=locomotion_owner_until,
                 command_timeout=command_timeout,
             )
@@ -329,19 +332,29 @@ def process_command_queue(
                 payload,
                 validation_error_type=validation_error_type,
             ):
-                command_buffer.record_direct_write(payload, now)
+                command_buffer.record_direct_write(payload, float(clock()))
             continue
 
         try:
-            command_buffer.merge_payload(payload)
+            command = command_payload_to_joint_command(payload)
         except CommandMessageValidationError as exc:
             driver.stop_locomotion()
             logger.warning("拒绝格式错误的 joint command payload: %s", exc)
+            continue
+
+        try:
+            validate_joint_command(command)
+        except ValueError as exc:
+            logger.warning("拒绝不安全的 joint command: %s", exc)
+            continue
+
+        command_buffer.merge_payload(payload)
 
     if stop_requested or not apply_commands:
         return stop_requested
 
-    due_names = command_buffer.select_due(now)
+    flush_now = float(clock())
+    due_names = command_buffer.select_due(flush_now)
     merged_payload = command_buffer.build_command_payload(due_names)
     if merged_payload is not None:
         dispatched_names = list(merged_payload["name"])
@@ -350,7 +363,7 @@ def process_command_queue(
             merged_payload,
             validation_error_type=validation_error_type,
         ):
-            command_buffer.mark_sent(dispatched_names, now)
+            command_buffer.mark_sent(dispatched_names, flush_now)
         else:
             command_buffer.discard_rejected(dispatched_names)
 
@@ -457,12 +470,10 @@ def robot_worker_main(
                                     + config.locomotion_command_timeout_seconds,
                                 )
 
-            cycle_now = time.monotonic()
             stop_requested = process_command_queue(
                 driver,
                 command_queue,
                 command_buffer,
-                now=cycle_now,
                 locomotion_owner_until=locomotion_owner_until,
                 command_timeout=config.locomotion_command_timeout_seconds,
                 validation_error_type=JointCommandValidationError,

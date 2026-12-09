@@ -37,6 +37,7 @@ from .actuators import (
     lift_sdk_to_m,
     locomotion_to_wheel_speeds,
     position_by_name,
+    validate_joint_command,
 )
 from .config import (
     ZERITH_H1_PRO_ACTUATOR_ORDER,
@@ -1445,56 +1446,21 @@ class ZerithH1ProDriver(BaseRobotDriver):
             requested_wheels = (
                 WHEEL_ACTUATORS & set(command.name) if command.velocity else set()
             )
-            non_finite_fields = [
-                field_name
-                for field_name in ("position", "velocity", "effort", "kp", "kd")
-                if any(
-                    not math.isfinite(float(value))
-                    for value in getattr(command, field_name)
-                )
-            ]
-            if non_finite_fields:
-                message = (
-                    "JointCommand fields must contain only finite values: "
-                    + ", ".join(non_finite_fields)
-                )
-                if requested_wheels:
-                    with self._locomotion_lock:
-                        self._stop_wheels_locked()
-                    raise WheelCommandValidationError(message)
-                raise JointCommandValidationError(message)
-
-            actuator_specs = specs_by_name(ZERITH_H1_PRO_ACTUATOR_SPECS)
-            for name in requested_wheels:
-                actuator_specs[name] = replace(
-                    actuator_specs[name],
-                    max_velocity=self.locomotion_max_wheel_speed_radps,
-                )
-            unknown_actuators = [
-                name for name in command.name if name not in actuator_specs
-            ]
-            if unknown_actuators:
-                message = "unknown JointCommand actuators: " + ", ".join(
-                    unknown_actuators
-                )
-                if requested_wheels:
-                    with self._locomotion_lock:
-                        self._stop_wheels_locked()
-                    raise WheelCommandValidationError(message)
-                raise JointCommandValidationError(message)
-
             try:
-                safe_command = clip_and_validate_command(command, actuator_specs)
-            except (KeyError, TypeError, ValueError) as exc:
+                safe_command = validate_joint_command(
+                    command,
+                    max_wheel_speed_radps=getattr(
+                        self,
+                        "locomotion_max_wheel_speed_radps",
+                        ZERITH_H1_PRO_DEFAULT_WHEEL_SPEED_RADPS,
+                    ),
+                )
+            except ValueError as exc:
                 if requested_wheels:
                     with self._locomotion_lock:
                         self._stop_wheels_locked()
-                    raise WheelCommandValidationError(
-                        f"invalid wheel JointCommand: {exc}"
-                    ) from exc
-                raise JointCommandValidationError(
-                    f"invalid JointCommand: {exc}"
-                ) from exc
+                    raise WheelCommandValidationError(str(exc)) from exc
+                raise JointCommandValidationError(str(exc)) from exc
 
             try:
                 current_mode = self.get_current_control_mode()
@@ -1547,25 +1513,6 @@ class ZerithH1ProDriver(BaseRobotDriver):
                 safe_command.name,
                 safe_command.kd,
             )
-            zero_stiffness_arm_joints = [
-                name
-                for name, kp_val in kp_by_name.items()
-                if name not in WHEEL_ACTUATORS
-                and name not in GRIPPER_ACTUATORS
-                and float(kp_val) == 0.0
-                and float(effort_by_name.get(name, 0.0)) == 0.0
-            ]
-            if zero_stiffness_arm_joints:
-                message = (
-                    "refusing kp=0.0 with effort=0.0 on load-bearing actuators "
-                    "(use -1.0 or omit kp for firmware defaults): "
-                    + ", ".join(zero_stiffness_arm_joints)
-                )
-                if requested_wheels:
-                    with self._locomotion_lock:
-                        self._stop_wheels_locked()
-                    raise WheelCommandValidationError(message)
-                raise JointCommandValidationError(message)
 
             wheel_names = WHEEL_ACTUATORS & set(safe_command.name)
             if wheel_names:
